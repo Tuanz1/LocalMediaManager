@@ -699,6 +699,49 @@ input[type=range] { accent-color: var(--blue); }
   header, .sidebar, .detail, .song-panel { box-shadow: 0 2px 10px rgba(48, 56, 110, .1); }
 }
 
+/* 影视刮削：tMM 风格单页布局 */
+.modal.scrape-modal { width: 1000px; max-width: 96vw; max-height: 92vh; }
+.modal.scrape-modal .modal-body { padding: 12px 14px; }
+.tmm-source { padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--th-bg);
+  font-size: 11px; color: var(--text-3); margin-bottom: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tmm-searchbar { display: flex; gap: 6px; margin-bottom: 8px; }
+.tmm-searchbar select { width: 150px; flex: none; }
+.tmm-searchbar select:nth-of-type(2) { width: 150px; }
+.tmm-searchbar .btn { padding: 6px 16px; flex: none; }
+.tmm-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 8px; height: 360px; }
+.tmm-results, .tmm-detail { border: 1px solid var(--line); border-radius: 8px; overflow: auto; background: var(--field-bg); }
+.tmm-results { display: flex; flex-direction: column; }
+.tmm-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.tmm-table th { position: sticky; top: 0; z-index: 1; background: var(--th-bg); font-weight: 500; text-align: left;
+  padding: 6px 8px; border-bottom: 1px solid var(--line); color: var(--text-3); }
+.tmm-table td { padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tmm-table tbody tr { cursor: pointer; }
+.tmm-table tbody tr:hover { background: var(--row-hover); }
+.tmm-table tbody tr.active { background: var(--row-active); }
+.tmm-table th:nth-child(2), .tmm-table td:nth-child(2) { width: 60px; }
+.tmm-table th:nth-child(3), .tmm-table td:nth-child(3) { width: 90px; color: var(--muted); }
+.tmm-score { display: inline-block; margin-left: 4px; padding: 0 4px; border-radius: 4px; font-size: 10px;
+  background: rgba(10,124,255,.14); color: var(--blue-deep); }
+.tmm-detail { padding: 0; }
+.tmm-detail-head { display: flex; gap: 10px; padding: 10px; border-bottom: 1px solid var(--line); }
+.tmm-poster { flex: none; width: 82px; height: 122px; object-fit: cover; border-radius: 5px; background: var(--field-hover); }
+.tmm-no-poster { display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--faint); }
+.tmm-detail-text { min-width: 0; flex: 1; }
+.tmm-detail-text h3 { margin: 0 0 2px; font-size: 14px; }
+.tmm-tagline { color: var(--muted); font-size: 11px; margin-top: 3px; }
+.tmm-overview { margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--text-2); max-height: 60px; overflow: auto; }
+.tmm-credits th:nth-child(2), .tmm-credits td:nth-child(2) { width: 45%; }
+.tmm-fields { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--field-bg); }
+.tmm-fields .diff-head { margin-bottom: 6px; }
+.tmm-tags { display: flex; flex-wrap: wrap; gap: 4px; max-height: 62px; overflow: auto; }
+.tmm-tag { font-size: 11px; padding: 2px 7px; border-radius: 4px; border: 1px solid var(--line);
+  background: var(--th-bg); color: var(--text-2); cursor: pointer; white-space: nowrap; }
+.tmm-tag:hover { border-color: var(--blue); }
+.tmm-tag.on { background: rgba(10,124,255,.14); color: var(--blue-deep); border-color: rgba(10,124,255,.4); }
+.tmm-tag.locked { border-style: dashed; }
+.tmm-options { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.tmm-options label { display: inline-flex; align-items: center; gap: 4px; }
+
 /* 影视刮削：图片选择 */
 .image-picker { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
 .image-choice { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 96px; padding: 6px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }

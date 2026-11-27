@@ -14,10 +14,10 @@ export function applyTheme(mode) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 }
 
-export function Modal({ title, onClose, children, wide = false }) {
+export function Modal({ title, onClose, children, wide = false, className = '' }) {
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className={`modal ${wide ? 'wide' : ''}`} onMouseDown={(e) => e.stopPropagation()}>
+      <div className={`modal ${wide ? 'wide' : ''} ${className}`} onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h2>{title}</h2>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">×</button>
@@ -1332,14 +1332,13 @@ export function StatsModal({ onClose }) {
 
 // 影视刮削弹窗（M2）：搜索候选 → 差异确认 → 写入
 export function VideoScrapeModal({ media, onClose, onDone }) {
-  const [step, setStep] = useState(1)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState(null)
   const [diff, setDiff] = useState(null)
   const [selected, setSelected] = useState(null)
   const [fieldSel, setFieldSel] = useState({})
-  const [forceSel, setForceSel] = useState({})
   const [imageSel, setImageSel] = useState({})
+  const [noOverwrite, setNoOverwrite] = useState(false)
   const [wantImages, setWantImages] = useState(true)
   const [wantNfo, setWantNfo] = useState(true)
   const [busy, setBusy] = useState(false)
@@ -1349,7 +1348,7 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
     setBusy(true); setMsg('')
     try {
       const res = await api.videoScrapeSearch({ media_id: media.id, query: q || '' })
-      setResult(res); setStep(2)
+      setResult(res); setSelected(null); setDiff(null)
       if (res.is_mock) setMsg('当前未配置 TMDB API Key，正在使用离线示例数据演示流程。可在设置中填入 Key 刮削真实元数据。')
     } catch (e) { setMsg(e.message) }
     finally { setBusy(false) }
@@ -1364,23 +1363,23 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
         media_id: media.id, provider: result.provider, external_id: cand.external_id,
       })
       setDiff(d)
-      const init = {}; const force = {}; const IMG = {}
-      (d.fields || []).forEach((f) => { init[f.key] = !!f.selected; force[f.key] = false })
+      const init = {}; const IMG = {}
+      (d.fields || []).forEach((f) => { init[f.key] = !!f.selected })
       (d.images || []).forEach((i) => { IMG[i.key] = !!i.selected })
-      setFieldSel(init); setForceSel(force); setImageSel(IMG)
-      setStep(3)
+      setFieldSel(init); setImageSel(IMG)
     } catch (e) { setMsg(e.message) }
     finally { setBusy(false) }
   }
 
   const doApply = async () => {
+    if (!selected) return
     setBusy(true); setMsg('')
     try {
       // External IDs are not part of the visible diff list but must always be
       // persisted, otherwise artwork/NFO and IMDb enrichment lack their IDs.
       const selectedFields = [...Object.keys(fieldSel).filter((k) => fieldSel[k]),
         'tmdb_id', 'imdb_id', 'tmdb_collection_id', 'collection_name']
-      const forceFields = Object.keys(forceSel).filter((k) => forceSel[k] && fieldSel[k])
+      const forceFields = noOverwrite ? [] : (diff?.fields || []).filter((f) => f.locked && fieldSel[f.key]).map((f) => f.key)
       const res = await api.videoScrapeApply({
         media_id: media.id, provider: result.provider,
         external_id: selected.external_id,
@@ -1397,109 +1396,119 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
     finally { setBusy(false) }
   }
 
+  const detail = diff?.detail || {}
+  const credits = detail.credits || {}
+  const cast = credits.cast || []
+  const crew = credits.crew || []
+  const detailPoster = detail.poster_url || selected?.poster_url || ''
+  const toggleField = (key) => setFieldSel((s) => ({ ...s, [key]: !s[key] }))
+
   return (
-    <Modal title={`刮削 · ${media.title}`} onClose={onClose} wide>
-      <div className="scrape-steps">
-        <span className={step >= 1 ? 'on' : ''}>1 搜索</span>
-        <span className={step >= 2 ? 'on' : ''}>2 选择</span>
-        <span className={step >= 3 ? 'on' : ''}>3 写入</span>
-      </div>
+    <Modal title={`搜索${media.media_type === 'tv' ? '电视节目' : '电影'} · ${media.title}`} onClose={onClose} wide className="scrape-modal">
       {busy && <p className="muted small">处理中…</p>}
       {msg && <p className="hint-text">{msg}</p>}
 
-      {step === 1 && (
-        <div className="row">
-          <input className="grow" placeholder="输入片名搜索" value={query} onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && doSearch(query)} />
-          <button className="btn" disabled={busy} onClick={() => doSearch(query)}>搜索</button>
+      <div className="tmm-source">
+        <span>{(media.sample_path || media.media_key || '').replace(/^(movie|tv):/, '')}</span>
+      </div>
+
+      <div className="tmm-searchbar">
+        <select value={result?.provider || 'tmdb'} disabled title="刮削器">
+          <option value="tmdb">themoviedb.org</option>
+        </select>
+        <input className="grow" value={query} placeholder="输入片名搜索"
+          onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch(query)} />
+        <select disabled title="语言">
+          <option>中文 (简体) (zh)</option>
+        </select>
+        <button className="btn" disabled={busy} onClick={() => doSearch(query)}>搜索</button>
+      </div>
+
+      <div className="tmm-main">
+        <div className="tmm-results">
+          <table className="tmm-table">
+            <thead><tr><th>搜索结果</th><th>年份</th><th>数据库编号</th></tr></thead>
+            <tbody>
+              {(result?.candidates || []).map((c, i) => (
+                <tr key={i} className={selected?.external_id === c.external_id ? 'active' : ''}
+                  onClick={() => pickCandidate(c)}>
+                  <td>{c.title} <span className="tmm-score">{Math.round(c.score)}</span></td>
+                  <td>{c.year || '-'}</td>
+                  <td>{c.external_id}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {!result?.candidates?.length && <p className="muted small" style={{ padding: 12 }}>没有找到候选，换个关键词试试。</p>}
         </div>
-      )}
 
-      {step === 2 && (
-        <>
-          <div className="row" style={{ marginBottom: 8 }}>
-            <input className="grow" value={query} placeholder="修改关键词后重新搜索"
-              onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch(query)} />
-            <button className="btn subtle" disabled={busy} onClick={() => doSearch(query)}>重新搜索</button>
-          </div>
-          <div className="candidate-list">
-            {(result?.candidates || []).map((c, i) => (
-              <div key={i} className={`candidate-card${selected?.external_id === c.external_id ? ' selected' : ''}`}
-                onClick={() => pickCandidate(c)}>
-                <div className="candidate-score">
-                  {c.poster_url && <img src={c.poster_url} alt="" loading="lazy"
-                    onLoad={(e) => e.currentTarget.parentElement.classList.add('has-poster')}
-                    onError={(e) => { e.currentTarget.style.display = 'none' }} />}
-                  <span className="candidate-score-num">{Math.round(c.score)}</span>
-                </div>
-                <div className="candidate-main">
-                  <strong>{c.title} <span className="muted small">{c.year}</span></strong>
-                  <p className="muted small">{c.overview || '无简介'}</p>
-                  <small className="muted">{c.reasons}</small>
-                </div>
-              </div>
-            ))}
-            {!result?.candidates?.length && <p className="muted">没有找到候选，换个关键词试试。</p>}
-          </div>
-        </>
-      )}
-
-      {step === 3 && diff && (
-        <>
-          <div className="diff-head">字段差异（勾选要写入的字段）</div>
-          <div className="diff-list">
-            {(diff.fields || []).map((f) => (
-              <div key={f.key} className="diff-row">
-                <label className="diff-check">
-                  <input type="checkbox" checked={!!fieldSel[f.key]} disabled={f.locked}
-                    onChange={(e) => setFieldSel({ ...fieldSel, [f.key]: e.target.checked })} />
-                  <span>{f.label}</span>
-                </label>
-                {f.locked && (
-                  <label className="diff-force muted small">
-                    <input type="checkbox" checked={!!forceSel[f.key]}
-                      onChange={(e) => setForceSel({ ...forceSel, [f.key]: e.target.checked })} />
-                    强制覆盖（已手动锁定）
-                  </label>
-                )}
-                <div className="diff-values">
-                  <div><span>当前</span><b>{f.current || '（空）'}</b></div>
-                  <div><span>新值</span><b>{f.incoming || '（空）'}</b></div>
-                </div>
-              </div>
-            ))}
-            {!diff.fields?.length && <p className="muted">没有字段差异。</p>}
-          </div>
-          {!!diff.images?.length && (
-            <div className="scrape-images">
-              <div className="diff-head">图片（勾选要下载）</div>
-              <div className="image-picker">
-                {diff.images.map((img) => (
-                  <label key={img.key} className="image-choice">
-                    <input type="checkbox" checked={!!imageSel[img.key]}
-                      onChange={(e) => setImageSel({ ...imageSel, [img.key]: e.target.checked })} />
-                    <img src={img.url} alt={img.label} loading="lazy"
+        <div className="tmm-detail">
+          {selected ? (
+            <>
+              <div className="tmm-detail-head">
+                {detailPoster
+                  ? <img className="tmm-poster" src={detailPoster} alt="海报"
                       onError={(e) => { e.currentTarget.style.display = 'none' }} />
-                    <span>{img.label}</span>
-                  </label>
-                ))}
+                  : <div className="tmm-poster tmm-no-poster">无海报</div>}
+                <div className="tmm-detail-text">
+                  <h3>{detail.title || selected.title} <span className="muted small">({detail.year || selected.year})</span></h3>
+                  <div className="muted small">{detail.original_title || selected.original_title || ''}</div>
+                  <div className="tmm-tagline">{detail.tagline || ''}</div>
+                  <div className="tmm-overview">{detail.overview || selected.overview || '无简介'}</div>
+                </div>
               </div>
-            </div>
+              <table className="tmm-table tmm-credits">
+                <thead><tr><th>名称</th><th>角色</th></tr></thead>
+                <tbody>
+                  {cast.slice(0, 30).map((p, i) => (
+                    <tr key={`c${i}`}><td>{p.name}</td><td>{p.character || '演员'}</td></tr>
+                  ))}
+                  {crew.filter((p) => ['Director', 'Writer', 'Screenplay', 'Creator'].includes(p.job)).slice(0, 10).map((p, i) => (
+                    <tr key={`w${i}`}><td>{p.name}</td><td>{p.job}</td></tr>
+                  ))}
+                  {!cast.length && !crew.length && <tr><td colSpan="2" className="muted">暂无演职员信息</td></tr>}
+                </tbody>
+              </table>
+            </>
+          ) : (
+            <div className="empty-detail">从左侧选择一个搜索结果查看详情</div>
           )}
-          <div className="row" style={{ marginTop: 8 }}>
-            <label className="muted small"><input type="checkbox" checked={wantImages}
-              onChange={(e) => setWantImages(e.target.checked)} /> 下载勾选图片</label>
-            <label className="muted small"><input type="checkbox" checked={wantNfo}
-              onChange={(e) => setWantNfo(e.target.checked)} /> 生成 NFO</label>
-          </div>
-        </>
-      )}
+        </div>
+      </div>
+
+      <div className="tmm-fields">
+        <div className="diff-head">刮削以下内容</div>
+        <div className="tmm-tags">
+          {(diff?.fields || []).map((f) => (
+            <button key={f.key} type="button"
+              className={`tmm-tag${fieldSel[f.key] ? ' on' : ''}${f.locked ? ' locked' : ''}`}
+              title={`${f.label}：当前 ${f.current || '（空）'} → 新值 ${f.incoming || '（空）'}${f.locked ? '（已手动锁定）' : ''}`}
+              onClick={() => toggleField(f.key)}>
+              {f.label}{fieldSel[f.key] ? ' ×' : ''}
+            </button>
+          ))}
+          {(diff?.images || []).map((img) => (
+            <button key={img.key} type="button" className={`tmm-tag${imageSel[img.key] ? ' on' : ''}`}
+              title={`图片：${img.label}`}
+              onClick={() => setImageSel((s) => ({ ...s, [img.key]: !s[img.key] }))}>
+              {img.label}{imageSel[img.key] ? ' ×' : ''}
+            </button>
+          ))}
+          {!diff && <span className="muted small">选择候选后可在此选择要写入的字段</span>}
+        </div>
+        <div className="tmm-options">
+          <label className="muted small"><input type="checkbox" checked={noOverwrite}
+            onChange={(e) => setNoOverwrite(e.target.checked)} /> 不要覆盖现有数据（保留手动修改过的字段）</label>
+          <label className="muted small"><input type="checkbox" checked={wantImages}
+            onChange={(e) => setWantImages(e.target.checked)} /> 下载勾选图片</label>
+          <label className="muted small"><input type="checkbox" checked={wantNfo}
+            onChange={(e) => setWantNfo(e.target.checked)} /> 生成 NFO</label>
+        </div>
+      </div>
 
       <div className="modal-actions">
-        {step === 3 && <button className="btn subtle" onClick={() => setStep(2)}>返回候选</button>}
-        {step >= 2 && <button className="btn subtle" onClick={() => setStep(1)}>重新搜索</button>}
-        {step === 3 && <button className="btn" disabled={busy || !Object.values(fieldSel).some(Boolean)} onClick={doApply}>确认写入</button>}
-        <button className="btn subtle" onClick={onClose}>关闭</button>
+        <button className="btn subtle" onClick={onClose}>取消</button>
+        <button className="btn" disabled={busy || !selected || !Object.values(fieldSel).some(Boolean)} onClick={doApply}>确定</button>
       </div>
     </Modal>
   )
