@@ -1,0 +1,1150 @@
+"""Local Emby Media Manager - music module API."""
+import json
+import shutil
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Query, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import dialog
+import emby
+import playlists
+import services
+from db import connect, get_settings, init_db, now, row_to_dict, set_setting
+from metadata import field_snapshot, read_metadata
+import organizer
+from organizer import plan as organize_plan
+from scanner import scan_source
+from video_scanner import scan_video_source, regroup_tv_titles
+from scrapers import get_scraper, list_providers
+from tasks import manager
+
+init_db()
+app = FastAPI(title="Emby Media Manager", version="0.1.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def cache_policy(request: Request, call_next):
+    """入口 HTML 必须每次校验，避免浏览器复用旧页面引用已删除的构建资源；
+    带哈希的构建产物可长期强缓存。"""
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    else:
+        response.headers["Cache-Control"] = "no-store, must-revalidate"
+    return response
+
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+
+
+class SourceIn(BaseModel):
+    path: str
+    name: str = ""
+    media_type: str = "music"
+    min_size_mb: float = 0
+    exclude_patterns: str = ""
+
+
+class TrackUpdate(BaseModel):
+    updates: dict = {}
+    options: dict = {}
+
+
+class BatchUpdate(BaseModel):
+    ids: list[int]
+    updates: dict = {}
+    options: dict = {}
+
+
+class DeleteTracks(BaseModel):
+    ids: list[int]
+
+
+class MarkScraped(BaseModel):
+    ids: list[int] = []
+    scraped: int = 1
+    all_complete: bool = False
+
+
+class PlaylistCreate(BaseModel):
+    name: str = ""
+    track_ids: list[int] = []
+
+
+class PlaylistRename(BaseModel):
+    name: str
+
+
+class PlaylistTracks(BaseModel):
+    track_ids: list[int] = []
+
+
+class ScrapeSearch(BaseModel):
+    provider: str = ""
+    query: str
+    kind: str = "album"
+
+
+class ScrapeDetail(BaseModel):
+    provider: str
+    candidate: dict
+    track_id: int | None = None
+
+
+class ScrapeApply(BaseModel):
+    track_id: int
+    provider: str
+    candidate: dict
+    detail: dict
+    matched: dict
+    options: dict = {}
+
+
+class ScrapeApplyBatch(BaseModel):
+    ids: list[int]
+    provider: str
+    candidate: dict
+    detail: dict
+    options: dict = {}
+
+
+class BatchScrape(BaseModel):
+    ids: list[int]
+    options: dict = {}
+
+
+class AutoScrape(BaseModel):
+    options: dict = {}
+
+
+class ArtistArtwork(BaseModel):
+    ids: list[int]
+    options: dict = {}
+
+
+class OrganizePreview(BaseModel):
+    ids: list[int] = []
+    source_id: int | None = None
+    template: str = ""
+    target_root: str = ""
+    collision_policy: str = "skip"
+
+
+class OrganizeExecute(BaseModel):
+    plans: list[dict]
+
+
+class CleanEmptyDirs(BaseModel):
+    roots: list[str]
+    exclude: list[str] = []
+
+
+class SettingsIn(BaseModel):
+    settings: dict
+
+
+class FolderDialogIn(BaseModel):
+    title: str = "选择音乐目录"
+
+
+@app.post("/api/dialog/folder")
+def pick_folder(body: FolderDialogIn | None = None):
+    try:
+        return {"path": dialog.pick_folder((body or FolderDialogIn()).title), "error": ""}
+    except dialog.PickerUnavailable as exc:
+        return {"path": None, "error": str(exc)}
+    except Exception as exc:
+        return {"path": None, "error": f"打开目录选择器失败：{exc}"}
+
+
+@app.get("/api/sources")
+def sources():
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT s.*, "
+            "(SELECT COUNT(*) FROM tracks t WHERE t.source_id=s.id) AS track_count, "
+            "(SELECT COUNT(*) FROM movie_files mf WHERE mf.source_id=s.id) AS movie_count, "
+            "(SELECT COUNT(*) FROM tv_episodes te WHERE te.source_id=s.id) AS episode_count, "
+            "(SELECT COUNT(*) FROM media_titles mt WHERE mt.source_id=s.id) AS title_count "
+            "FROM sources s ORDER BY s.id"
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+@app.post("/api/sources")
+def add_source(body: SourceIn):
+    path = Path(body.path).expanduser().resolve()
+    if not path.is_dir():
+        raise HTTPException(400, "目录不存在")
+    media_type = body.media_type if body.media_type in ("music", "movie", "tv") else "music"
+    with connect() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO sources(path, name, media_type, min_size_mb, exclude_patterns, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (str(path), body.name or path.name, media_type, body.min_size_mb,
+                 body.exclude_patterns, now()),
+            )
+        except Exception:
+            raise HTTPException(400, "该目录已添加")
+        source_id = cur.lastrowid
+    scan_fn = scan_source if media_type == "music" else scan_video_source
+    task_id = manager.run(
+        "scan",
+        lambda report, cancelled: scan_fn(source_id, str(path), report, cancelled),
+    )
+    return {
+        "id": source_id, "task_id": task_id, "path": str(path),
+        "name": body.name or path.name, "media_type": media_type,
+    }
+
+
+@app.delete("/api/sources/{source_id}")
+def delete_source(source_id: int):
+    with connect() as conn:
+        title_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM media_titles WHERE source_id=?", (source_id,)
+        ).fetchall()]
+        conn.execute("DELETE FROM tracks WHERE source_id=?", (source_id,))
+        conn.execute("DELETE FROM movie_files WHERE source_id=?", (source_id,))
+        conn.execute("DELETE FROM tv_episodes WHERE source_id=?", (source_id,))
+        for table in ("media_credits", "media_images", "media_subtitles", "media_match_logs"):
+            for title_id in title_ids:
+                conn.execute(
+                    f"DELETE FROM {table} WHERE owner_type='title' AND owner_id=?", (title_id,)
+                )
+        conn.executemany("DELETE FROM media_titles WHERE id=?", [(i,) for i in title_ids])
+        conn.execute("DELETE FROM sources WHERE id=?", (source_id,))
+    return {"ok": True}
+
+
+@app.post("/api/scan")
+def scan(source_id: int | None = None):
+    with connect() as conn:
+        if source_id:
+            rows = conn.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM sources").fetchall()
+    if not rows:
+        raise HTTPException(404, "没有可扫描的数据源")
+
+    def worker(report, cancelled):
+        errors, added, updated, removed = [], 0, 0, 0
+        for i, source in enumerate(rows, 1):
+            if report:
+                report(message=f"扫描数据源 {i}/{len(rows)}：{source['name']}")
+            scan_fn = scan_source if (source["media_type"] or "music") == "music" else scan_video_source
+            result = scan_fn(source["id"], source["path"], report, cancelled)
+            added += result["added"]
+            updated += result["updated"]
+            removed += result["removed"]
+            errors.extend(result["errors"])
+            if source["media_type"] == "tv":
+                regroup_tv_titles(source["id"])
+        return {"errors": errors, "message": f"扫描完成：新增 {added}，更新 {updated}，移除 {removed}"}
+
+    return {"task_id": manager.run("scan", worker)}
+
+
+@app.get("/api/tasks/{task_id}")
+def task(task_id: int):
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "任务不存在")
+    data = row_to_dict(row)
+    data["result"] = json.loads(data.pop("result_json", "") or "[]")
+    return data
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel_task(task_id: int):
+    return {"ok": manager.cancel(task_id)}
+
+
+SORT_COLUMNS = {
+    "title": "title", "artist": "artist", "album": "album",
+    "year": "year", "format": "format", "duration": "duration",
+    "rel_path": "rel_path",
+}
+
+
+@app.get("/api/tracks")
+def tracks(
+    source_id: int | None = None,
+    artist: str = "",
+    album: str = "",
+    genre: str = "",
+    q: str = "",
+    scraped: str = "",
+    page: int = 1,
+    size: int = 50,
+    sort: str = "title",
+    order: str = "asc",
+):
+    clauses, params = [], []
+    for column, value in (("source_id", source_id), ("artist", artist), ("album", album), ("genre", genre)):
+        if value:
+            clauses.append(f"{column}=?" if column == "source_id" else f"{column} LIKE ?")
+            params.append(value if column == "source_id" else f"%{value}%")
+    if q:
+        clauses.append("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR path LIKE ?)")
+        params.extend([f"%{q}%"] * 4)
+    if scraped in ("0", "1"):
+        clauses.append("scraped=?")
+        params.append(int(scraped))
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    limit = 10**9 if size <= 0 else size
+    offset = 0 if size <= 0 else (page - 1) * size
+    column = SORT_COLUMNS.get(sort, "title")
+    direction = "DESC" if order.lower() == "desc" else "ASC"
+    order_by = f"{column} COLLATE NOCASE {direction}"
+    return {
+        "total": services.count_tracks(where, tuple(params)),
+        "items": services.get_tracks(where, tuple(params), limit, offset, order_by),
+    }
+
+
+@app.get("/api/duplicates")
+def duplicates(mode: str = "meta"):
+    if mode not in ("meta", "file"):
+        raise HTTPException(400, "mode 只能是 meta 或 file")
+    groups = services.find_duplicates(mode)
+    return {"mode": mode, "groups": groups, "total": len(groups)}
+
+
+@app.get("/api/filters")
+def filters():
+    with connect() as conn:
+        result = {}
+        for key in ("artist", "album_artist", "album", "genre", "year", "format"):
+            result[key] = [
+                {"value": r[0], "count": r[1]}
+                for r in conn.execute(
+                    f"SELECT {key}, COUNT(*) FROM tracks WHERE {key} IS NOT NULL AND {key}!='' "
+                    f"GROUP BY {key} ORDER BY COUNT(*) DESC, {key} LIMIT 200"
+                ).fetchall()
+            ]
+        result["scraped"] = [
+            {"value": str(r[0]), "count": r[1]}
+            for r in conn.execute(
+                "SELECT scraped, COUNT(*) FROM tracks GROUP BY scraped ORDER BY scraped"
+            ).fetchall()
+        ]
+    return result
+
+
+MEDIA_SORT_COLUMNS = {
+    "title": "mt.title",
+    "year": "mt.year",
+    "rating": "mt.rating",
+    "added": "mt.id",
+    "updated": "mt.updated_at",
+    "file_count": "mt.file_count",
+}
+
+
+def _media_list(media_type, source_id=None, q="", year="", scraped="", page=1,
+                size=50, sort="title", order="asc"):
+    clauses, params = ["mt.media_type=?"], [media_type]
+    if source_id:
+        clauses.append("mt.source_id=?")
+        params.append(source_id)
+    if q:
+        clauses.append("(mt.title LIKE ? OR mt.original_title LIKE ? OR mt.overview LIKE ?)")
+        params.extend([f"%{q}%"] * 3)
+    if year:
+        clauses.append("mt.year=?")
+        params.append(year)
+    if scraped in ("0", "1"):
+        clauses.append("mt.scraped=?")
+        params.append(int(scraped))
+    where = "WHERE " + " AND ".join(clauses)
+    column = MEDIA_SORT_COLUMNS.get(sort, "mt.title")
+    direction = "DESC" if order.lower() == "desc" else "ASC"
+    offset = 0 if size <= 0 else (page - 1) * size
+    limit = 10**9 if size <= 0 else size
+    with connect() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM media_titles mt {where}", tuple(params)
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT mt.*,
+              (SELECT COUNT(*) FROM movie_files mf WHERE mf.title_id=mt.id) AS movie_file_count,
+              (SELECT COUNT(*) FROM tv_episodes te WHERE te.title_id=mt.id) AS episode_count,
+              (SELECT COUNT(*) FROM tv_seasons ts WHERE ts.title_id=mt.id) AS season_count,
+              (SELECT mf.resolution FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS resolution,
+              (SELECT mf.format FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS format,
+              (SELECT mf.codec FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS codec,
+              (SELECT mf.rel_path FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS sample_path,
+              (SELECT te.rel_path FROM tv_episodes te WHERE te.title_id=mt.id ORDER BY te.id LIMIT 1) AS episode_path
+            FROM media_titles mt {where}
+            ORDER BY {column} COLLATE NOCASE {direction}
+            LIMIT ? OFFSET ?
+            """,
+            tuple(params) + (limit, offset),
+        ).fetchall()
+    return {"total": total, "items": [row_to_dict(r) for r in rows]}
+
+
+@app.get("/api/media/filters")
+def media_filters(media_type: str = "movie"):
+    if media_type not in ("movie", "tv"):
+        raise HTTPException(400, "media_type 只能是 movie 或 tv")
+    result = {}
+    with connect() as conn:
+        for key in ("year", "genres", "countries", "languages"):
+            result[key] = [
+                {"value": r[0], "count": r[1]}
+                for r in conn.execute(
+                    f"SELECT {key}, COUNT(*) FROM media_titles WHERE media_type=? AND {key}!='' "
+                    f"GROUP BY {key} ORDER BY COUNT(*) DESC LIMIT 200", (media_type,)
+                ).fetchall()
+            ]
+        result["scraped"] = [
+            {"value": str(r[0]), "count": r[1]}
+            for r in conn.execute(
+                "SELECT scraped, COUNT(*) FROM media_titles WHERE media_type=? GROUP BY scraped",
+                (media_type,),
+            ).fetchall()
+        ]
+    return result
+
+
+@app.get("/api/movies")
+def movies(source_id: int | None = None, q: str = "", year: str = "", scraped: str = "",
+           page: int = 1, size: int = 50, sort: str = "title", order: str = "asc"):
+    return _media_list("movie", source_id, q, year, scraped, page, size, sort, order)
+
+
+@app.get("/api/tv/shows")
+def tv_shows(source_id: int | None = None, q: str = "", year: str = "", scraped: str = "",
+             page: int = 1, size: int = 50, sort: str = "title", order: str = "asc"):
+    return _media_list("tv", source_id, q, year, scraped, page, size, sort, order)
+
+
+@app.get("/api/tv/shows/{show_id}/seasons")
+def tv_seasons(show_id: int):
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT ts.*, (SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=ts.id) AS episode_count "
+            "FROM tv_seasons ts WHERE ts.title_id=? ORDER BY ts.season_number", (show_id,)
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+@app.get("/api/tv/seasons/{season_id}/episodes")
+def tv_episodes(season_id: int):
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tv_episodes WHERE season_id=? ORDER BY episode_number, id", (season_id,)
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+@app.get("/api/tv/shows/{show_id}/tree")
+def tv_tree(show_id: int):
+    with connect() as conn:
+        seasons = [row_to_dict(r) for r in conn.execute(
+            "SELECT ts.*, (SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=ts.id) AS episode_count "
+            "FROM tv_seasons ts WHERE ts.title_id=? ORDER BY ts.season_number", (show_id,)
+        ).fetchall()]
+        for season in seasons:
+            season["episodes"] = [row_to_dict(r) for r in conn.execute(
+                "SELECT id, title_id, season_id, season_number, episode_number, title, rel_path, "
+                "resolution, format, codec, duration, scraped, has_nfo, has_subtitle "
+                "FROM tv_episodes WHERE season_id=? ORDER BY episode_number, id", (season["id"],)
+            ).fetchall()]
+    return seasons
+
+
+@app.post("/api/tv/regroup")
+def tv_regroup(source_id: int | None = None):
+    task_id = manager.run(
+        "scan",
+        lambda report, cancelled: regroup_tv_titles(source_id, report),
+    )
+    return {"task_id": task_id}
+
+
+@app.get("/api/media/{media_id}")
+def media_detail(media_id: int):
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "影视条目不存在")
+        data = row_to_dict(row)
+        data["files"] = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM movie_files WHERE title_id=? ORDER BY id", (media_id,)
+        ).fetchall()]
+        data["seasons"] = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM tv_seasons WHERE title_id=? ORDER BY season_number", (media_id,)
+        ).fetchall()]
+        data["episodes"] = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM tv_episodes WHERE title_id=? ORDER BY season_number, episode_number, id",
+            (media_id,),
+        ).fetchall()]
+        data["images"] = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM media_images WHERE owner_type='title' AND owner_id=?", (media_id,)
+        ).fetchall()]
+        data["credits"] = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM media_credits WHERE owner_type='title' AND owner_id=? ORDER BY order_index",
+            (media_id,),
+        ).fetchall()]
+    return data
+
+
+@app.get("/api/media/{media_id}/technical")
+def media_technical(media_id: int):
+    with connect() as conn:
+        files = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM movie_files WHERE title_id=? ORDER BY id", (media_id,)
+        ).fetchall()]
+        episodes = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM tv_episodes WHERE title_id=? ORDER BY season_number, episode_number, id",
+            (media_id,),
+        ).fetchall()]
+    return {"files": files, "episodes": episodes}
+
+
+# ---- 影视刮削（M2-2：搜索候选与详情差异，均不写库）----
+class VideoSearchIn(BaseModel):
+    media_id: int
+    query: str = ""
+    provider: str = ""
+    limit: int = 20
+
+
+class VideoDetailIn(BaseModel):
+    media_id: int
+    provider: str
+    external_id: str
+
+
+class VideoApplyIn(BaseModel):
+    media_id: int
+    provider: str = ""
+    external_id: str = ""
+    incoming: dict = {}
+    detail: dict = {}
+    selected_fields: list | None = None
+    force_fields: list = []
+    images: dict = {}
+    query: str = ""
+    score: float = 0
+    download_images: bool | None = None
+    generate_nfo: bool | None = None
+
+
+class VideoEditIn(BaseModel):
+    updates: dict = {}
+
+
+@app.post("/api/scrape/video/search")
+def video_search(body: VideoSearchIn):
+    try:
+        import video_scrape
+        return video_scrape.search_media(
+            body.media_id, query=body.query,
+            provider_name=body.provider or None, limit=body.limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"搜索失败：{exc}")
+
+
+@app.post("/api/scrape/video/detail")
+def video_detail(body: VideoDetailIn):
+    try:
+        import video_scrape
+        return video_scrape.media_detail_diff(
+            body.media_id, body.provider, body.external_id
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"获取详情失败：{exc}")
+
+
+@app.post("/api/scrape/video/apply")
+def video_apply(body: VideoApplyIn):
+    try:
+        import video_write
+        options = {
+            "provider": body.provider,
+            "external_id": body.external_id,
+            "selected_fields": body.selected_fields,
+            "force_fields": body.force_fields,
+            "images": body.images,
+            "query": body.query,
+            "score": body.score,
+        }
+        if body.download_images is not None:
+            options["download_images"] = body.download_images
+        if body.generate_nfo is not None:
+            options["generate_nfo"] = body.generate_nfo
+        return video_write.apply_scrape(
+            body.media_id, body.incoming, body.detail or None, options
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"写入失败：{exc}")
+
+
+@app.put("/api/media/{media_id}")
+def video_edit(media_id: int, body: VideoEditIn):
+    try:
+        import video_write
+        return video_write.edit_media(media_id, body.updates)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"编辑失败：{exc}")
+
+
+class VideoAutoIn(BaseModel):
+    media_type: str = ""
+    min_score: float = 80
+    download_images: bool = True
+    generate_nfo: bool = True
+
+
+@app.get("/api/video/providers/config")
+def video_providers_config():
+    """Provider availability + masked config status (no secrets)."""
+    import video_providers as vp
+    s = get_settings()
+    return {
+        "providers": vp.list_providers(),
+        "available": [p for p in ("tmdb", "imdb", "mock")],
+        "tmdb_configured": bool((s.get("tmdb_api_key") or "").strip()),
+        "omdb_configured": bool((s.get("omdb_api_key") or "").strip()),
+        "active": "tmdb" if (s.get("tmdb_api_key") or "").strip() else "mock",
+        "language": s.get("tmdb_language", "zh-CN"),
+        "region": s.get("tmdb_region", "CN"),
+        "order": s.get("video_provider_order", "tmdb,imdb"),
+        "generate_nfo": s.get("generate_nfo", "1"),
+    }
+
+
+@app.post("/api/scrape/video/auto")
+def video_auto_scrape(body: VideoAutoIn = VideoAutoIn()):
+    import video_auto
+    options = {
+        "min_score": body.min_score,
+        "download_images": body.download_images,
+        "generate_nfo": body.generate_nfo,
+    }
+    media_type = body.media_type if body.media_type in ("movie", "tv") else None
+    task_id = manager.run(
+        "scrape_video",
+        lambda report, cancelled: video_auto.auto_scrape_video(
+            media_type, options, report, cancelled
+        ),
+    )
+    return {"task_id": task_id}
+
+
+@app.get("/api/tracks/{track_id}")
+def track_detail(track_id: int):
+    track = services.get_track(track_id)
+    if not track:
+        raise HTTPException(404, "曲目不存在")
+    meta = read_metadata(track["path"])
+    track["current_tags"] = field_snapshot(meta)
+    track["current_tags"]["lyrics"] = meta.get("lyrics", "")
+    track["file_info"] = {
+        "format": meta.get("format"), "duration": meta.get("duration"),
+        "bitrate": meta.get("bitrate"), "sample_rate": meta.get("sample_rate"),
+        "channels": meta.get("channels"), "tag_type": meta.get("tag_type"),
+    }
+    return track
+
+
+@app.get("/api/tracks/{track_id}/cover")
+def track_cover(track_id: int):
+    track = services.get_track(track_id)
+    if not track or not track.get("cover_path") or not Path(track["cover_path"]).exists():
+        raise HTTPException(404, "没有封面")
+    return FileResponse(track["cover_path"])
+
+
+@app.get("/api/tracks/{track_id}/stream")
+def stream_track(track_id: int, range: str | None = Header(default=None)):
+    """Stream a local audio file with HTTP Range support for seeking."""
+    import mimetypes
+    import os
+    import re
+
+    track = services.get_track(track_id)
+    if not track:
+        raise HTTPException(404, "曲目不存在")
+    path = Path(track["path"])
+    if not path.exists():
+        raise HTTPException(404, "文件不存在")
+    file_size = path.stat().st_size
+    mime = mimetypes.guess_type(str(path))[0] or "audio/mpeg"
+
+    start, end = 0, file_size - 1
+    status_code = 200
+    if range:
+        match = re.match(r"bytes=(\d+)-(\d*)", range)
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2)) if match.group(2) else file_size - 1
+            end = min(end, file_size - 1)
+            if start > end or start >= file_size:
+                raise HTTPException(416, "Invalid range")
+            status_code = 206
+
+    length = end - start + 1
+    chunk_size = 256 * 1024
+
+    def generate():
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            remaining = length
+            while remaining > 0:
+                data = fh.read(min(chunk_size, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Type": mime,
+    }
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+    return StreamingResponse(generate(), status_code=status_code, headers=headers)
+
+
+@app.patch("/api/tracks/{track_id}")
+def update_track(track_id: int, body: TrackUpdate):
+    track = services.get_track(track_id)
+    if not track:
+        raise HTTPException(404, "曲目不存在")
+    meta = read_metadata(track["path"])
+    before = field_snapshot(meta)
+    before["lyrics"] = meta.get("lyrics", "")
+    if body.options.get("preview"):
+        resolved = services._apply_rules(before, body.options.get("rules") or [], track)
+        resolved.update({k: v for k, v in body.updates.items() if k in resolved})
+        return {"before": before, "after": resolved}
+    task_id = manager.run(
+        "edit",
+        lambda report, cancelled: services.apply_edits(
+            [track_id], body.updates, body.options, None, report, cancelled
+        ),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/tracks/batch-update")
+def batch_update(body: BatchUpdate):
+    if not body.ids:
+        raise HTTPException(400, "未选择曲目")
+    task_id = manager.run(
+        "edit",
+        lambda report, cancelled: services.apply_edits(
+            body.ids, body.updates, body.options, None, report, cancelled
+        ),
+        total=len(body.ids),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/tracks/mark-scraped")
+def mark_scraped(body: MarkScraped):
+    if body.all_complete:
+        # One-click baseline: mark every track whose core metadata is already
+        # complete, so an initial batch scrape doesn't re-fetch the whole library.
+        all_tracks = services.get_tracks(limit=10 ** 9)
+        ids = [t["id"] for t in all_tracks if services.is_complete_track(t)]
+    else:
+        if not body.ids:
+            raise HTTPException(400, "未选择曲目")
+        ids = body.ids
+    count = services.set_scraped(ids, 1 if body.scraped else 0)
+    return {"ok": True, "updated": count, "scraped": bool(body.scraped)}
+
+
+@app.post("/api/tracks/delete")
+def delete_tracks(body: DeleteTracks):
+    if not body.ids:
+        raise HTTPException(400, "未选择曲目")
+    if len(body.ids) > 100:
+        raise HTTPException(400, "单次最多删除 100 首，请分批操作")
+    task_id = manager.run(
+        "delete",
+        lambda report, cancelled: services.delete_tracks(body.ids, None, report, cancelled),
+        total=len(body.ids),
+    )
+    return {"task_id": task_id}
+
+
+@app.get("/api/scrapers")
+def scrapers():
+    return list_providers()
+
+
+@app.post("/api/scrape/search")
+def scrape_search(body: ScrapeSearch):
+    provider = body.provider or get_settings().get("scraper_provider", "netease")
+    try:
+        return get_scraper(provider).search(body.query, body.kind)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/scrape/detail")
+def scrape_detail(body: ScrapeDetail):
+    try:
+        detail = get_scraper(body.provider).detail(body.candidate)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    if body.track_id:
+        track = services.get_track(body.track_id)
+        if track:
+            from difflib import SequenceMatcher
+            if not detail.get("tracks") and (detail.get("album") or detail.get("year")):
+                # 详情接口受限时，用本地曲目 + 搜索到的专辑级元数据构造一条可保存候选，
+                # 保证专辑名/年份/封面等仍能写入，而不会因为曲目列表为空完全无法保存。
+                detail["tracks"] = [{
+                    "title": track.get("title") or "",
+                    "artist": track.get("artist") or "",
+                    "album": detail.get("album") or "",
+                    "album_artist": detail.get("album_artist") or "",
+                    "year": detail.get("year") or "",
+                    "track": "", "disc": "", "song_id": "",
+                }]
+                detail["degraded"] = True
+            title = (track.get("title") or "").lower()
+            scored = []
+            for item in detail.get("tracks", []):
+                score = SequenceMatcher(None, title, (item.get("title") or "").lower()).ratio()
+                scored.append({**item, "match_score": round(score, 2)})
+            ranked = sorted(scored, key=lambda t: t["match_score"], reverse=True)
+            detail["suggested_index"] = 0 if ranked and ranked[0]["match_score"] >= 0.55 else None
+            detail["tracks"] = ranked
+    return detail
+
+
+@app.post("/api/scrape/apply")
+def scrape_apply(body: ScrapeApply):
+    task_id = manager.run(
+        "scrape",
+        lambda report, cancelled: services.apply_scrape(
+            body.track_id, body.candidate, body.detail, body.matched,
+            {**body.options, "task_id": None},
+        ),
+        total=1,
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/scrape/apply-batch")
+def scrape_apply_batch(body: ScrapeApplyBatch):
+    if not body.ids:
+        raise HTTPException(400, "未选择曲目")
+    task_id = manager.run(
+        "scrape",
+        lambda report, cancelled: services.apply_scrape_batch(
+            body.ids, body.candidate, body.detail, body.options, report, cancelled
+        ),
+        total=len(body.ids),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/scrape/batch")
+def scrape_batch(body: BatchScrape):
+    if not body.ids:
+        raise HTTPException(400, "未选择曲目")
+    if len(body.ids) > 500:
+        raise HTTPException(400, "单次最多批量刮削 500 首，请分批操作")
+    task_id = manager.run(
+        "batch_scrape",
+        lambda report, cancelled: services.batch_scrape(
+            body.ids, body.options, report, cancelled
+        ),
+        total=len(body.ids),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/scrape/auto")
+def scrape_auto(body: AutoScrape):
+    task_id = manager.run(
+        "auto_scrape",
+        lambda report, cancelled: services.auto_scrape(body.options, report, cancelled),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/artists/artwork")
+def artists_artwork(body: ArtistArtwork):
+    if not body.ids:
+        raise HTTPException(400, "未选择曲目")
+    if len(body.ids) > 500:
+        raise HTTPException(400, "单次最多 500 首，请分批操作")
+    task_id = manager.run(
+        "artist_artwork",
+        lambda report, cancelled: services.save_artist_artwork(
+            body.ids, body.options, report, cancelled
+        ),
+        total=len(body.ids),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/organize/preview")
+def organize_preview(body: OrganizePreview):
+    settings = get_settings()
+    template = body.template or settings.get("organize_template", "")
+    if not template:
+        raise HTTPException(400, "未设置整理模板")
+    where, params = "", ()
+    if body.ids:
+        where = "WHERE id IN (" + ",".join("?" for _ in body.ids) + ")"
+        params = tuple(body.ids)
+    elif body.source_id:
+        where, params = "WHERE source_id=?", (body.source_id,)
+    else:
+        raise HTTPException(400, "请选择曲目或数据源")
+    tracks = services.get_tracks(where, params, limit=10000)
+    target_root = body.target_root or str(Path(tracks[0]["path"]).parent) if tracks else ""
+    if not target_root:
+        raise HTTPException(400, "未设置目标根目录")
+    plans = organize_plan(
+        tracks, template, target_root, body.collision_policy or settings.get("collision_policy", "skip")
+    )
+    # 整理后可能需要清理空文件夹的根目录：涉及的数据源根 + 目标根
+    roots = set()
+    with connect() as conn:
+        source_roots = {r["id"]: r["path"] for r in conn.execute("SELECT id, path FROM sources").fetchall()}
+    for t in tracks:
+        root = source_roots.get(t.get("source_id"))
+        if root:
+            roots.add(root)
+    if target_root:
+        roots.add(str(Path(target_root).resolve()))
+    return {"plans": plans, "cleanup_roots": sorted(roots)}
+
+
+@app.post("/api/organize/execute")
+def organize_execute(body: OrganizeExecute):
+    task_id = manager.run(
+        "organize",
+        lambda report, cancelled: services.execute_organize(body.plans, None, report, cancelled),
+        total=len(body.plans),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/organize/empty-dirs")
+def find_empty_dirs(body: CleanEmptyDirs):
+    """Preview truly empty folders under the given roots (excluded paths protected)."""
+    found = []
+    for root in body.roots:
+        found.extend(organizer.empty_dirs(root, exclude=body.exclude))
+    return {"dirs": sorted(set(found))}
+
+
+@app.post("/api/organize/clean-empty")
+def clean_empty_dirs(body: CleanEmptyDirs):
+    """Move truly empty folders to the OS trash (recoverable)."""
+    dirs = []
+    for root in body.roots:
+        dirs.extend(organizer.empty_dirs(root, exclude=body.exclude))
+    dirs = sorted(set(dirs))
+    task_id = manager.run(
+        "cleanup",
+        lambda report, cancelled: services.cleanup_empty_dirs(dirs, report, cancelled),
+        total=len(dirs),
+    )
+    return {"task_id": task_id, "count": len(dirs)}
+
+
+@app.get("/api/operations")
+def operations(limit: int = 100):
+    with connect() as conn:
+        rows = conn.execute("SELECT * FROM operations ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+@app.post("/api/operations/{operation_id}/rollback")
+def rollback(operation_id: int):
+    try:
+        return services.rollback(operation_id)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/playlists")
+def playlists_list():
+    return playlists.list_playlists()
+
+
+@app.post("/api/playlists")
+def playlists_create(body: PlaylistCreate):
+    return playlists.create_playlist(body.name, body.track_ids)
+
+
+@app.get("/api/playlists/{playlist_id}")
+def playlists_get(playlist_id: int):
+    result = playlists.get_playlist(playlist_id)
+    if not result:
+        raise HTTPException(404, "歌单不存在")
+    return result
+
+
+@app.put("/api/playlists/{playlist_id}")
+def playlists_rename(playlist_id: int, body: PlaylistRename):
+    if not playlists.get_playlist(playlist_id, with_tracks=False):
+        raise HTTPException(404, "歌单不存在")
+    return playlists.rename_playlist(playlist_id, body.name)
+
+
+@app.delete("/api/playlists/{playlist_id}")
+def playlists_delete(playlist_id: int):
+    playlists.delete_playlist(playlist_id)
+    return {"ok": True}
+
+
+@app.put("/api/playlists/{playlist_id}/tracks")
+def playlists_set_tracks(playlist_id: int, body: PlaylistTracks):
+    if not playlists.get_playlist(playlist_id, with_tracks=False):
+        raise HTTPException(404, "歌单不存在")
+    return playlists.set_playlist_tracks(playlist_id, body.track_ids)
+
+
+@app.post("/api/playlists/{playlist_id}/tracks")
+def playlists_add_tracks(playlist_id: int, body: PlaylistTracks):
+    if not playlists.get_playlist(playlist_id, with_tracks=False):
+        raise HTTPException(404, "歌单不存在")
+    return playlists.add_tracks(playlist_id, body.track_ids)
+
+
+@app.delete("/api/playlists/{playlist_id}/tracks/{track_id}")
+def playlists_remove_track(playlist_id: int, track_id: int):
+    return playlists.remove_track(playlist_id, track_id)
+
+
+@app.post("/api/emby/test")
+def emby_test():
+    try:
+        return emby.test_connection()
+    except emby.EmbyError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/playlists/{playlist_id}/sync")
+def playlists_sync(playlist_id: int):
+    result = playlists.get_playlist(playlist_id)
+    if not result:
+        raise HTTPException(404, "歌单不存在")
+    try:
+        sync_result = emby.sync_playlist(result)
+    except emby.EmbyError as exc:
+        raise HTTPException(400, str(exc))
+    import json as _json
+    playlists.record_sync(playlist_id, _json.dumps(sync_result, ensure_ascii=False))
+    return sync_result
+
+
+COOKIE_MASK = "********"
+
+
+def _safe_settings():
+    """Return settings with secrets masked so they never leak to the browser."""
+    data = get_settings()
+    data["netease_cookie_configured"] = "1" if data.get("netease_cookie") else "0"
+    if data.get("netease_cookie"):
+        data["netease_cookie"] = COOKIE_MASK
+    # TMDB/OMDb keys are personal credentials: report only whether set.
+    for key in ("tmdb_api_key", "omdb_api_key"):
+        data[key + "_configured"] = "1" if data.get(key) else "0"
+        if data.get(key):
+            data[key] = COOKIE_MASK
+    return data
+
+
+class NeteaseCookieIn(BaseModel):
+    cookie: str = ""
+
+
+@app.get("/api/settings")
+def settings():
+    return _safe_settings()
+
+
+@app.put("/api/settings")
+def update_settings(body: SettingsIn):
+    for key, value in body.settings.items():
+        # Secrets are never overwritten by masked values from a generic save.
+        if key in ("netease_cookie", "tmdb_api_key", "omdb_api_key"):
+            if value == COOKIE_MASK or value == "":
+                continue
+        set_setting(key, value)
+    return _safe_settings()
+
+
+@app.put("/api/scrapers/netease/cookie")
+def set_netease_cookie(body: NeteaseCookieIn):
+    cookie = (body.cookie or "").strip()
+    if cookie:
+        set_setting("netease_cookie", cookie)
+    else:
+        set_setting("netease_cookie", "")
+    return _safe_settings()
+
+
+@app.delete("/api/scrapers/netease/cookie")
+def clear_netease_cookie():
+    set_setting("netease_cookie", "")
+    return _safe_settings()
+
+
+@app.get("/api/stats")
+def stats():
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS tracks, COUNT(DISTINCT artist) AS artists, "
+            "COUNT(DISTINCT album) AS albums, COALESCE(SUM(size),0) AS bytes, "
+            "SUM(CASE WHEN has_cover=0 THEN 1 ELSE 0 END) AS no_cover, "
+            "SUM(CASE WHEN lyrics IS NULL OR lyrics='' THEN 1 ELSE 0 END) AS no_lyrics, "
+            "SUM(CASE WHEN scraped=1 THEN 1 ELSE 0 END) AS scraped "
+            "FROM tracks"
+        ).fetchone()
+        formats = conn.execute(
+            "SELECT format, COUNT(*) AS count FROM tracks GROUP BY format ORDER BY count DESC"
+        ).fetchall()
+    result = row_to_dict(row)
+    result["formats"] = [dict(f) for f in formats]
+    return result
+
+
+if FRONTEND_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")

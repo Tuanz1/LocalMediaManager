@@ -1,0 +1,189 @@
+"""Emby server integration: connection test, audio item lookup, playlist sync.
+
+All communication uses the Emby REST API with an API key (X-Emby-Token header).
+Only metadata and playlist operations are performed; no audio content is uploaded.
+"""
+import urllib.parse
+
+import httpx
+
+from db import connect, get_settings, now, row_to_dict
+
+
+class EmbyError(Exception):
+    pass
+
+
+def _config():
+    s = get_settings()
+    url = (s.get("emby_url") or "").strip().rstrip("/")
+    key = (s.get("emby_api_key") or "").strip()
+    if not url or not key:
+        raise EmbyError("请先在设置中填写 Emby 服务器地址和 API Key")
+    return url, key
+
+
+def _client(url, key):
+    return httpx.Client(
+        timeout=30,
+        headers={"X-Emby-Token": key, "Accept": "application/json"},
+        base_url=url,
+    )
+
+
+def _get_user_id(client, configured=""):
+    if configured:
+        return configured
+    r = client.get("/emby/Users/Query")
+    r.raise_for_status()
+    users = (r.json() or {}).get("Items") or []
+    if not users:
+        raise EmbyError("Emby 服务器没有可用用户，请在设置中手动填写 UserId")
+    return users[0]["Id"]
+
+
+def test_connection():
+    url, key = _config()
+    try:
+        with _client(url, key) as client:
+            r = client.get("/emby/System/Info")
+            r.raise_for_status()
+            info = r.json() or {}
+            user_id = _get_user_id(client, (get_settings().get("emby_user_id") or "").strip())
+            return {
+                "ok": True,
+                "server": info.get("ServerName", ""),
+                "version": info.get("Version", ""),
+                "user_id": user_id,
+            }
+    except EmbyError:
+        raise
+    except Exception as exc:
+        raise EmbyError(f"连接 Emby 失败：{exc}")
+
+
+def list_audio_items():
+    """Return {normalized_path: emby_item_id} for all audio items in Emby."""
+    url, key = _config()
+    user_id = _get_user_id(_client(url, key), (get_settings().get("emby_user_id") or "").strip())
+    mapping = {}
+    start = 0
+    limit = 2000
+    with _client(url, key) as client:
+        while True:
+            r = client.get(
+                "/emby/Items",
+                params={
+                    "Recursive": "true",
+                    "IncludeItemTypes": "Audio",
+                    "Fields": "Path",
+                    "StartIndex": start,
+                    "Limit": limit,
+                    "UserId": user_id,
+                },
+            )
+            r.raise_for_status()
+            items = (r.json() or {}).get("Items") or []
+            for item in items:
+                path = item.get("Path")
+                if path:
+                    mapping[_norm_path(path)] = item["Id"]
+            if len(items) < limit:
+                break
+            start += limit
+    return mapping, user_id
+
+
+def _norm_path(path):
+    import os
+    import unicodedata
+    path = unicodedata.normalize("NFC", (path or "")).replace("\\", "/")
+    return os.path.normpath(path).lower()
+
+
+def _existing_playlist_id(client, name, user_id):
+    r = client.get(
+        "/emby/Items",
+        params={
+            "Recursive": "true",
+            "IncludeItemTypes": "Playlist",
+            "StartIndex": 0,
+            "Limit": 500,
+            "UserId": user_id,
+        },
+    )
+    r.raise_for_status()
+    for item in (r.json() or {}).get("Items") or []:
+        if item.get("Name") == name and (item.get("MediaType") or "").lower() == "audio":
+            return item["Id"]
+    return None
+
+
+def sync_playlist(playlist):
+    """Create or replace a playlist on Emby. Returns a result summary."""
+    url, key = _config()
+    mapping, user_id = list_audio_items()
+    tracks = playlist["tracks"]
+    matched_ids, missing = [], []
+    for t in tracks:
+        item_id = mapping.get(_norm_path(t["path"]))
+        if item_id:
+            matched_ids.append(item_id)
+        else:
+            missing.append(t["title"] or t["path"])
+    if not matched_ids:
+        raise EmbyError(
+            "没有曲目能匹配到 Emby 媒体库。请确认这些文件已加入 Emby 音乐库且路径一致。"
+        )
+
+    name = playlist["name"]
+    with _client(url, key) as client:
+        existing = _existing_playlist_id(client, name, user_id)
+        if existing:
+            # 删除旧条目后重建，保证顺序与内容一致
+            r = client.get(f"/emby/Playlists/{existing}/Items", params={"UserId": user_id})
+            r.raise_for_status()
+            entries = [
+                it["PlaylistItemId"]
+                for it in (r.json() or {}).get("Items") or []
+                if it.get("PlaylistItemId")
+            ]
+            if entries:
+                r = client.request(
+                    "DELETE",
+                    f"/emby/Playlists/{existing}/Items",
+                    params={"EntryIds": ",".join(entries)},
+                )
+                r.raise_for_status()
+        # 分批添加，减少 URL 长度
+        playlist_id = existing
+        batch_size = 200
+        for i in range(0, len(matched_ids), batch_size):
+            batch = matched_ids[i:i + batch_size]
+            if playlist_id:
+                r = client.post(
+                    f"/emby/Playlists/{playlist_id}/Items",
+                    params={"Ids": ",".join(batch), "UserId": user_id},
+                )
+                r.raise_for_status()
+            else:
+                r = client.post(
+                    "/emby/Playlists",
+                    params={
+                        "Name": name,
+                        "Ids": ",".join(batch),
+                        "UserId": user_id,
+                        "MediaType": "Audio",
+                    },
+                )
+                r.raise_for_status()
+                playlist_id = (r.json() or {}).get("Id")
+                if not playlist_id:
+                    raise EmbyError("Emby 创建播放列表未返回 Id")
+
+    return {
+        "playlist_id": playlist_id,
+        "synced": len(matched_ids),
+        "missing": missing,
+        "replaced": bool(existing),
+    }

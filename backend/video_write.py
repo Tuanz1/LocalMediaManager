@@ -1,0 +1,290 @@
+"""Write scraped / edited metadata to video titles (M2-3 + M2-5 write path)."""
+import json
+
+from db import connect, now, row_to_dict, log_operation
+from video_providers import get_provider, enrich_imdb, cache_get, cache_set
+import video_artwork
+import nfo as nfo_mod
+
+# Fields allowed to be written into media_titles by the scrape/apply layer.
+TITLE_FIELDS = (
+    "title", "original_title", "sort_title", "year", "release_date", "overview",
+    "tagline", "rating", "votes", "certification", "genres", "countries",
+    "languages", "studios", "networks", "status", "runtime", "tmdb_id",
+    "imdb_id", "tvdb_id", "collection_name", "franchise_id",
+    "tmdb_collection_id", "franchise_order", "franchise_phase",
+)
+
+
+def _load_locks(media):
+    try:
+        return set(json.loads((media or {}).get("field_locks") or "[]"))
+    except Exception:
+        return set()
+
+
+def _filter_by_locks(incoming, locks, force_keys=None):
+    """Drop locked fields unless explicitly forced by the user."""
+    force = set(force_keys or [])
+    return {k: v for k, v in (incoming or {}).items() if k not in locks or k in force}
+
+
+def _apply_collection(conn, media_id, detail):
+    """Backfill movie_franchises from TMDB belongs_to_collection (design §7.3)."""
+    collection = (detail or {}).get("collection") or {}
+    cid = str(collection.get("id") or "")
+    if not cid:
+        return {}
+    row = conn.execute(
+        "SELECT id FROM movie_franchises WHERE tmdb_collection_id=?", (cid,)
+    ).fetchone()
+    if row:
+        franchise_id = row["id"]
+    else:
+        cur = conn.execute(
+            "INSERT INTO movie_franchises(name, original_name, tmdb_collection_id, overview, "
+            "first_release_year, created_at) VALUES(?,?,?,?,?,?)",
+            (
+                collection.get("name") or "",
+                collection.get("original_title") or "",
+                cid,
+                collection.get("overview") or "",
+                (collection.get("parts") or [{}])[0].get("release_date", "")[:4],
+                now(),
+            ),
+        )
+        franchise_id = cur.lastrowid
+    parts = collection.get("parts") or []
+    ordered = sorted([p for p in parts if p.get("release_date")], key=lambda p: p["release_date"])
+    order = 0
+    for idx, part in enumerate(ordered, 1):
+        if str(part.get("id")) == str((detail or {}).get("external_id")) or str(part.get("id")) == str(detail.get("tmdb_id", "")):
+            order = idx
+            break
+    return {
+        "collection_name": collection.get("name") or "",
+        "tmdb_collection_id": cid,
+        "franchise_id": franchise_id,
+        "franchise_order": order,
+    }
+
+
+def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
+    """Write season + episode fields for TV titles."""
+    updated_seasons = updated_episodes = 0
+    for season in (detail or {}).get("seasons") or []:
+        num = season.get("season_number")
+        if num is None:
+            continue
+        row = conn.execute(
+            "SELECT * FROM tv_seasons WHERE title_id=? AND season_number=?", (media_id, num)
+        ).fetchone()
+        if not row:
+            continue
+        season_fields = {
+            "title": season.get("name") or "",
+            "overview": season.get("overview") or "",
+            "air_date": season.get("air_date") or "",
+        }
+        # Season-level locks stored as JSON in a dedicated key would need schema;
+        # for M2 we apply all season fields (episode titles are filename-derived).
+        conn.execute(
+            "UPDATE tv_seasons SET title=?,overview=?,air_date=?,scraped=1,updated_at=? WHERE id=?",
+            (season_fields["title"], season_fields["overview"], season_fields["air_date"], now(), row["id"]),
+        )
+        updated_seasons += 1
+        for ep in season.get("episodes") or []:
+            en = ep.get("episode_number")
+            if not en:
+                continue
+            erow = conn.execute(
+                "SELECT id FROM tv_episodes WHERE title_id=? AND season_number=? AND episode_number=?",
+                (media_id, num, en),
+            ).fetchone()
+            if not erow:
+                continue  # keep M1 filename-derived data for unmatched episodes
+            conn.execute(
+                "UPDATE tv_episodes SET title=?,overview=?,air_date=?,runtime=?,imdb_id=?,"
+                "tmdb_id=?,still_path=?,scraped=1,updated_at=? WHERE id=?",
+                (
+                    ep.get("name") or "", ep.get("overview") or "", ep.get("air_date") or "",
+                    int(ep.get("runtime") or 0), ep.get("imdb_id") or "",
+                    str(ep.get("id") or ""), "", now(), erow["id"],
+                ),
+            )
+            updated_episodes += 1
+    return updated_seasons, updated_episodes
+
+
+def apply_scrape(media_id, incoming, detail=None, options=None):
+    """Apply a scraped detail to a title. Returns a result summary.
+
+    ``incoming`` is the normalized field dict from media_detail_diff.
+    ``options`` may include:
+      - ``selected_fields``: list of field keys to write (others ignored)
+      - ``force_fields``: list of locked keys the user chose to overwrite
+      - ``images``: dict of image type -> {selected}
+      - ``download_images``, ``generate_nfo``: bool overrides
+      - ``provider``, ``external_id``: for artwork URLs / cache
+    """
+    options = options or {}
+    from db import get_settings
+    settings = get_settings()
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
+        if not row:
+            raise ValueError("影视条目不存在")
+        media = row_to_dict(row)
+    media_type = media["media_type"]
+    locks = _load_locks(media)
+
+    selected = options.get("selected_fields")
+    force = set(options.get("force_fields") or [])
+    fields = dict(incoming or {})
+    # Normalize provider detail keys into local field names (auto path passes
+    # the raw detail; manual path passes an already-normalized dict).
+    if fields.get("vote_average") and not fields.get("rating"):
+        fields["rating"] = fields["vote_average"]
+    if fields.get("vote_count") and not fields.get("votes"):
+        fields["votes"] = fields["vote_count"]
+    if "collection" in fields and "tmdb_collection_id" not in fields:
+        collection = fields.get("collection") or {}
+        fields["tmdb_collection_id"] = str(collection.get("id") or "") if isinstance(collection, dict) else ""
+        fields["collection_name"] = collection.get("name", "") if isinstance(collection, dict) else ""
+    if selected is not None:
+        fields = {k: v for k, v in fields.items() if k in selected}
+    fields = _filter_by_locks(fields, locks, force)
+
+    # Normalize list values for storage.
+    for key in ("genres", "countries", "languages", "studios", "networks"):
+        if key in fields and isinstance(fields[key], list):
+            fields[key] = "|".join(
+                x.get("name", "") if isinstance(x, dict) else str(x) for x in fields[key] if x
+            )
+
+    # Collection backfill (unlocked only).
+    collection_update = {}
+    if media_type == "movie" and detail and "collection_name" not in locks:
+        with connect() as conn:
+            collection_update = _apply_collection(conn, media_id, detail)
+
+    write_fields = {k: v for k, v in fields.items() if k in TITLE_FIELDS}
+    write_fields.update(collection_update)
+
+    with connect() as conn:
+        # Capture before snapshot for operation log (no full-file backup for scrape).
+        before = {k: media.get(k) for k in write_fields}
+        if write_fields:
+            cols = ", ".join(f"{k}=?" for k in write_fields)
+            conn.execute(
+                f"UPDATE media_titles SET {cols}, scraped=1, last_scrape_at=?, "
+                f"scrape_provider=?, updated_at=? WHERE id=?",
+                tuple(write_fields.values())
+                + (now(), options.get("provider") or "", now(), media_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE media_titles SET scraped=1, last_scrape_at=?, scrape_provider=?, updated_at=? WHERE id=?",
+                (now(), options.get("provider") or "", now(), media_id),
+            )
+        us = ue = 0
+        if media_type == "tv" and detail:
+            us, ue = _write_tv_details(conn, media_id, detail, locks, force, settings)
+
+    # Write credits.
+    credits_written = 0
+    if detail and (detail.get("credits") or {}):
+        credits_written = _write_credits(media_id, detail)
+
+    # Artwork + NFO.
+    art_result = {"written": [], "bytes": 0, "people": 0}
+    nfo_written = []
+    want_images = str(options.get("download_images", settings.get("cover_download", "1"))) not in ("0", "False", "false", False)
+    want_nfo = str(options.get("generate_nfo", settings.get("generate_nfo", "1"))) not in ("0", "False", "false", False)
+    provider = get_provider(options.get("provider") or "tmdb", settings)
+    overwrite = str(settings.get("overwrite_artwork", "0")) == "1"
+    if want_images:
+        art_result = video_artwork.save_artwork(
+            media_id, media_type, detail, options.get("images"), overwrite, provider
+        )
+    if want_nfo:
+        meta = dict(media)
+        meta.update(write_fields)
+        nfo_written = nfo_mod.generate_nfo(
+            media_id, media_type, meta, detail, manual=False, overwrite=overwrite
+        )
+
+    # Match log.
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO media_match_logs(owner_type,owner_id,provider,query,candidate_id,score,result,created_at) "
+            "VALUES('title',?,?,?,?,?,?,?)",
+            (
+                media_id, options.get("provider") or "",
+                options.get("query") or "", str(options.get("external_id") or ""),
+                float(options.get("score") or 0), "applied", now(),
+            ),
+        )
+    # log_operation opens its own connection; call it outside the write transaction.
+    log_operation(
+        "scrape_video", f"media:{media_id}", before, write_fields, None,
+    )
+
+    return {
+        "ok": True,
+        "media_id": media_id,
+        "fields_written": sorted(write_fields.keys()),
+        "locked_skipped": sorted(locks - force),
+        "seasons_updated": us,
+        "episodes_updated": ue,
+        "credits_written": credits_written,
+        "artwork": art_result,
+        "nfo": nfo_written,
+    }
+
+
+def _write_credits(media_id, detail):
+    credits = (detail or {}).get("credits") or {}
+    rows = []
+    for i, person in enumerate((credits.get("cast") or [])[:30]):
+        rows.append(("cast", person.get("name", ""), person.get("character", ""), i, person.get("_local_profile", "")))
+    order = 30
+    job_map = {"director": "director", "writer": "writer", "producer": "producer"}
+    for person in credits.get("crew") or []:
+        role = job_map.get((person.get("job") or "").lower())
+        if role:
+            rows.append((role, person.get("name", ""), "", order, person.get("_local_profile", "")))
+            order += 1
+    if not rows:
+        return 0
+    with connect() as conn:
+        conn.execute("DELETE FROM media_credits WHERE owner_type='title' AND owner_id=?", (media_id,))
+        conn.executemany(
+            "INSERT INTO media_credits(owner_type,owner_id,person_name,role_type,character_name,order_index,profile_path) "
+            "VALUES('title',?,?,?,?,?,?)",
+            [(media_id, role, name, character, idx, profile) for role, name, character, idx, profile in rows],
+        )
+    return len(rows)
+
+
+def edit_media(media_id, updates, force=False):
+    """Manual edit. Writes fields and records them in field_locks."""
+    allowed = set(TITLE_FIELDS)
+    clean = {k: v for k, v in (updates or {}).items() if k in allowed}
+    if not clean:
+        raise ValueError("没有可编辑的字段")
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
+        if not row:
+            raise ValueError("影视条目不存在")
+        media = row_to_dict(row)
+        locks = _load_locks(media)
+        locks.update(clean.keys())
+        before = {k: media.get(k) for k in clean}
+        cols = ", ".join(f"{k}=?" for k in clean)
+        conn.execute(
+            f"UPDATE media_titles SET {cols}, field_locks=?, updated_at=? WHERE id=?",
+            tuple(clean.values()) + (json.dumps(sorted(locks), ensure_ascii=False), now(), media_id),
+        )
+    log_operation("edit_video", f"media:{media_id}", before, clean, None)
+    return {"ok": True, "media_id": media_id, "updated": sorted(clean.keys()), "field_locks": sorted(locks)}

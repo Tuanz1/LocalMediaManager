@@ -1,0 +1,48 @@
+# ---- 依赖与构建产物 ----
+node_modules/
+frontend/dist/
+frontend/.vite/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ---- 运行时数据（库/缓存/日志，均位于 ~/.emby-media-manager） ----
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+
+# ---- 本地配置与密钥 ----
+.env
+.env.*
+!.env.example
+*.local
+
+# ---- 媒体与刮削产物（避免把真实媒体库提交进仓库） ----
+*.nfo
+*.jpg
+*.jpeg
+*.png
+*.webp
+!docs/**/*.png
+!docs/**/*.jpg
+!docs/**/*.webp
+
+# ---- 系统与编辑器 ----
+.DS_Store
+Thumbs.db
+*.bak
+*.orig
+*.swp
+.vscode/
+.idea/
+
+# ---- 工具内置工作记录 ----
+.workbuddy/
+
+# ---- 本地临时清单 / 备份 ----
+*-manifest.txt
+backups/

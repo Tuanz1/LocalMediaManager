@@ -1,0 +1,111 @@
+async function request(path, options = {}) {
+  const method = (options.method || 'GET').toUpperCase()
+  // 只读请求在网络抖动或连接被复用时可能偶发 Failed to fetch，自动重试；
+  // 写操作不重试，避免重复执行。
+  const maxAttempts = method === 'GET' ? 3 : 1
+  let lastError
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await fetch(path, {
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        ...options,
+        body: options.body ? JSON.stringify(options.body) : undefined,
+      })
+      if (!response.ok) {
+        let message = `请求失败 ${response.status}`
+        try {
+          const data = await response.json()
+          message = data.detail || message
+        } catch (_) {}
+        throw new Error(message)
+      }
+      return await response.json()
+    } catch (e) {
+      lastError = e
+      const isNetworkError = e instanceof TypeError
+      if (!isNetworkError || attempt === maxAttempts) break
+      await new Promise((resolve) => setTimeout(resolve, 250 * attempt))
+    }
+  }
+  throw lastError
+}
+
+export const api = {
+  pickFolder: (title) => request('/api/dialog/folder', { method: 'POST', body: { title: title || '选择音乐目录' } }),
+  sources: () => request('/api/sources'),
+  addSource: (body) => request('/api/sources', { method: 'POST', body }),
+  deleteSource: (id) => request(`/api/sources/${id}`, { method: 'DELETE' }),
+  scan: (sourceId) => request('/api/scan', { method: 'POST', body: { source_id: sourceId } }),
+  task: (id) => request(`/api/tasks/${id}`),
+  cancelTask: (id) => request(`/api/tasks/${id}/cancel`, { method: 'POST' }),
+  tracks: (params) => request('/api/tracks?' + new URLSearchParams(params)),
+  track: (id) => request(`/api/tracks/${id}`),
+  filters: () => request('/api/filters'),
+  updateTrack: (id, body) => request(`/api/tracks/${id}`, { method: 'PATCH', body }),
+  batchUpdate: (body) => request('/api/tracks/batch-update', { method: 'POST', body }),
+  deleteTracks: (body) => request('/api/tracks/delete', { method: 'POST', body }),
+  duplicates: (mode) => request(`/api/duplicates?mode=${mode}`),
+  scrapers: () => request('/api/scrapers'),
+  scrapeSearch: (body) => request('/api/scrape/search', { method: 'POST', body }),
+  scrapeDetail: (body) => request('/api/scrape/detail', { method: 'POST', body }),
+  scrapeApply: (body) => request('/api/scrape/apply', { method: 'POST', body }),
+  scrapeApplyBatch: (body) => request('/api/scrape/apply-batch', { method: 'POST', body }),
+  batchScrape: (body) => request('/api/scrape/batch', { method: 'POST', body }),
+  autoScrape: (body) => request('/api/scrape/auto', { method: 'POST', body }),
+  artistArtwork: (body) => request('/api/artists/artwork', { method: 'POST', body }),
+  markScraped: (body) => request('/api/tracks/mark-scraped', { method: 'POST', body }),
+  saveNeteaseCookie: (cookie) => request('/api/scrapers/netease/cookie', { method: 'PUT', body: { cookie } }),
+  clearNeteaseCookie: () => request('/api/scrapers/netease/cookie', { method: 'DELETE' }),
+  organizePreview: (body) => request('/api/organize/preview', { method: 'POST', body }),
+  organizeExecute: (body) => request('/api/organize/execute', { method: 'POST', body }),
+  findEmptyDirs: (body) => request('/api/organize/empty-dirs', { method: 'POST', body }),
+  cleanEmptyDirs: (body) => request('/api/organize/clean-empty', { method: 'POST', body }),
+  operations: () => request('/api/operations'),
+  rollback: (id) => request(`/api/operations/${id}/rollback`, { method: 'POST' }),
+  playlists: () => request('/api/playlists'),
+  createPlaylist: (body) => request('/api/playlists', { method: 'POST', body }),
+  getPlaylist: (id) => request(`/api/playlists/${id}`),
+  renamePlaylist: (id, name) => request(`/api/playlists/${id}`, { method: 'PUT', body: { name } }),
+  deletePlaylist: (id) => request(`/api/playlists/${id}`, { method: 'DELETE' }),
+  setPlaylistTracks: (id, trackIds) => request(`/api/playlists/${id}/tracks`, { method: 'PUT', body: { track_ids: trackIds } }),
+  addPlaylistTracks: (id, trackIds) => request(`/api/playlists/${id}/tracks`, { method: 'POST', body: { track_ids: trackIds } }),
+  removePlaylistTrack: (id, trackId) => request(`/api/playlists/${id}/tracks/${trackId}`, { method: 'DELETE' }),
+  syncPlaylist: (id) => request(`/api/playlists/${id}/sync`, { method: 'POST' }),
+  embyTest: () => request('/api/emby/test', { method: 'POST' }),
+  streamUrl: (id) => `/api/tracks/${id}/stream`,
+  settings: () => request('/api/settings'),
+  saveSettings: (settings) => request('/api/settings', { method: 'PUT', body: { settings } }),
+  stats: () => request('/api/stats'),
+  mediaList: (mediaType, params) => request(
+    `/api/${mediaType === 'movie' ? 'movies' : 'tv/shows'}?` + new URLSearchParams(params)
+  ),
+  mediaDetail: (id) => request(`/api/media/${id}`),
+  mediaTechnical: (id) => request(`/api/media/${id}/technical`),
+  mediaFilters: (mediaType) => request(`/api/media/filters?media_type=${mediaType}`),
+  tvSeasons: (showId) => request(`/api/tv/shows/${showId}/seasons`),
+  tvEpisodes: (seasonId) => request(`/api/tv/seasons/${seasonId}/episodes`),
+  tvTree: (showId) => request(`/api/tv/shows/${showId}/tree`),
+  tvRegroup: (sourceId) => request('/api/tv/regroup', { method: 'POST', body: { source_id: sourceId || null } }),
+  // ---- 影视刮削（M2）----
+  videoScrapeSearch: (body) => request('/api/scrape/video/search', { method: 'POST', body }),
+  videoScrapeDetail: (body) => request('/api/scrape/video/detail', { method: 'POST', body }),
+  videoScrapeApply: (body) => request('/api/scrape/video/apply', { method: 'POST', body }),
+  videoAutoScrape: (body) => request('/api/scrape/video/auto', { method: 'POST', body }),
+  videoEdit: (id, updates) => request(`/api/media/${id}`, { method: 'PUT', body: { updates } }),
+  videoSettings: () => request('/api/video/providers/config'),
+}
+
+// 删除确认偏好：仅保存在本机浏览器，勾选「下次不再提醒」后跳过确认弹窗
+const DELETE_CONFIRM_KEY = 'emmm_delete_skip_confirm'
+export const deleteConfirm = {
+  shouldSkip: () => {
+    try { return localStorage.getItem(DELETE_CONFIRM_KEY) === '1' } catch (_) { return false }
+  },
+  setSkip: (skip) => {
+    try {
+      if (skip) localStorage.setItem(DELETE_CONFIRM_KEY, '1')
+      else localStorage.removeItem(DELETE_CONFIRM_KEY)
+    } catch (_) {}
+  },
+}

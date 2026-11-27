@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Emby Media Manager · 音乐库</title>
+    <script>
+      /* 启动诊断：把脚本错误 / 资源加载失败直接显示在页面上，便于移动端排查 */
+      (function () {
+        function show(msg) {
+          var box = document.getElementById('boot-error');
+          if (!box) {
+            box = document.createElement('div');
+            box.id = 'boot-error';
+            box.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:999999;max-height:45vh;overflow:auto;background:#b32424;color:#fff;padding:12px 14px;font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-all';
+            document.body.appendChild(box);
+          }
+          box.textContent += msg + '\n';
+        }
+        window.addEventListener('error', function (e) {
+          var t = e.target;
+          if (t && t !== window && (t.src || t.href)) {
+            show('资源加载失败: ' + (t.src || t.href));
+            return;
+          }
+          show('JS 错误: ' + (e.message || 'unknown') + '\n@ ' + (e.filename || '') + ':' + (e.lineno || '') + ':' + (e.colno || ''));
+        }, true);
+        window.addEventListener('unhandledrejection', function (e) {
+          show('Promise 异常: ' + ((e.reason && (e.reason.stack || e.reason.message)) || e.reason));
+        });
+        setTimeout(function () {
+          var root = document.getElementById('root');
+          if (window.__EMM_MOUNTED__ || (root && root.children.length)) return;
+          show('模块脚本未执行，正在以兼容模式重新加载…');
+          var mod = document.querySelector('script[type="module"][src]');
+          if (!mod) { show('找不到入口脚本'); return; }
+          var fallback = document.createElement('script');
+          fallback.src = mod.src;
+          fallback.onload = function () {
+            setTimeout(function () {
+              var box = document.getElementById('boot-error');
+              var r = document.getElementById('root');
+              if (box && r && r.children.length) box.remove();
+              else show('兼容模式加载后页面仍为空');
+            }, 800);
+          };
+          fallback.onerror = function () { show('兼容模式加载失败: ' + mod.src); };
+          document.body.appendChild(fallback);
+        }, 2500);
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
