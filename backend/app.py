@@ -1,6 +1,7 @@
 """Local Emby Media Manager - music module API."""
 import json
 import shutil
+import sqlite3
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Header, Request
@@ -510,10 +511,15 @@ def media_detail(media_id: int):
 @app.get("/api/media/{media_id}/poster")
 def media_poster(media_id: int):
     """Serve the locally downloaded poster for list/thumbnail display."""
-    with connect() as conn:
-        row = conn.execute(
-            "SELECT poster_path FROM media_titles WHERE id=?", (media_id,)
-        ).fetchone()
+    try:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT poster_path FROM media_titles WHERE id=?", (media_id,)
+            ).fetchone()
+    except sqlite3.Error:
+        # Transient DB contention must not turn an image request into a 500;
+        # the frontend hides the <img> on error anyway.
+        raise HTTPException(404, "海报信息暂时不可用")
     path = Path(row["poster_path"]) if row and row["poster_path"] else None
     if not path or not path.is_file():
         raise HTTPException(404, "该条目还没有本地海报")
