@@ -52,6 +52,9 @@ def clean_search_title(value):
     Search queries must be clean or TMDB/mock matching degrades.
     """
     value = re.sub(r"[._]+", " ", value or "")
+    # Drop parenthesized years like "(2004)" / "（2008）" before other cleanup;
+    # otherwise strip() would remove only the closing paren and leave "(2004".
+    value = re.sub(r"[（(]\s*(19|20)\d{2}\s*[)）]", " ", value)
     value = re.sub(r"[（(]\s*[)）]", " ", value)  # empty parentheses
     value = re.sub(r"[《》〈〉「」『』]", " ", value)
     for token in ("aac", "flac", "mp3", "ac3", "eac3", "dts", "dtshd", "truehd", "atmos", "ddp",

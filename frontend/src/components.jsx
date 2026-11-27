@@ -1332,7 +1332,7 @@ export function StatsModal({ onClose }) {
 
 // 影视刮削弹窗（M2）：搜索候选 → 差异确认 → 写入
 export function VideoScrapeModal({ media, onClose, onDone }) {
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(media.title || '')
   const [result, setResult] = useState(null)
   const [diff, setDiff] = useState(null)
   const [selected, setSelected] = useState(null)
@@ -1354,7 +1354,7 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
     finally { setBusy(false) }
   }
 
-  useEffect(() => { doSearch('') }, [])
+  useEffect(() => { doSearch(media.title || '') }, [])
 
   const pickCandidate = async (cand) => {
     setSelected(cand); setBusy(true); setMsg('')
