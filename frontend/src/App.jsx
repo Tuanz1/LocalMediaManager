@@ -441,7 +441,7 @@ function App() {
                       return (
                         <tr key={t.id} className={detail?.id === t.id ? 'active' : ''} onClick={() => openTrack(t.id)} title="点击查看元数据">
                           <td onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={selectedIds.includes(t.id)} onChange={() => { toggle(t.id); openTrack(t.id) }} /></td>
-                          <td className="title-cell"><img className="media-thumb" src={`/api/media/${t.id}/poster`} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />{t.title}{!!t.scraped && <span className="scraped-badge" title="已刮削完整">已刮削</span>}<small>{t.sample_path || t.media_key}</small></td>
+                          <td className="title-cell">{!!t.poster_path && <img className="media-thumb" src={`/api/media/${t.id}/poster`} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />}{t.title}{!!t.scraped && <span className="scraped-badge" title="已刮削完整">已刮削</span>}<small>{t.sample_path || t.media_key}</small></td>
                           <td>{t.year || '-'}</td><td>{t.rating || '-'}</td><td>{t.resolution || '-'}</td><td>{t.format || '-'}</td><td>{t.movie_file_count || 0}</td>
                         </tr>
                       )
@@ -454,7 +454,7 @@ function App() {
                           <td onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={selectedIds.includes(t.id)} onChange={() => { toggle(t.id); openTrack(t.id) }} /></td>
                           <td className="title-cell tree-show-cell">
                             <button className={`tree-toggle${showOpen ? ' open' : ''}`} onClick={(e) => { e.stopPropagation(); toggleShow(t.id) }} title={showOpen ? '收起季与分集' : '展开季与分集'}>▶</button>
-                            <img className="media-thumb" src={`/api/media/${t.id}/poster`} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                            {!!t.poster_path && <img className="media-thumb" src={`/api/media/${t.id}/poster`} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
                             {t.title}{!!t.scraped && <span className="scraped-badge" title="已刮削完整">已刮削</span>}
                             <small>{t.episode_path || t.media_key}</small>
                           </td>

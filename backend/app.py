@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -508,6 +508,14 @@ def media_detail(media_id: int):
     return data
 
 
+# 1x1 transparent PNG — returned instead of 404 so <img> requests never
+# surface as "resource failed to load" in the browser console.
+_PLACEHOLDER_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000a49444154789c6360000000020001e221bc330000000049454e44ae426082"
+)
+
+
 @app.get("/api/media/{media_id}/poster")
 def media_poster(media_id: int):
     """Serve the locally downloaded poster for list/thumbnail display."""
@@ -516,14 +524,13 @@ def media_poster(media_id: int):
             row = conn.execute(
                 "SELECT poster_path FROM media_titles WHERE id=?", (media_id,)
             ).fetchone()
-    except sqlite3.Error:
-        # Transient DB contention must not turn an image request into a 500;
-        # the frontend hides the <img> on error anyway.
-        raise HTTPException(404, "海报信息暂时不可用")
-    path = Path(row["poster_path"]) if row and row["poster_path"] else None
-    if not path or not path.is_file():
-        raise HTTPException(404, "该条目还没有本地海报")
-    return FileResponse(path, media_type="image/jpeg")
+        path = Path(row["poster_path"]) if row and row["poster_path"] else None
+        if path and path.is_file():
+            return FileResponse(path, media_type="image/jpeg")
+    except (sqlite3.Error, OSError):
+        # Transient DB/IO contention must not surface as a broken <img>.
+        pass
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png")
 
 
 @app.get("/api/media/{media_id}/technical")
