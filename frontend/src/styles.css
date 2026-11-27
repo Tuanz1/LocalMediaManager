@@ -642,9 +642,18 @@ input[type=range] { accent-color: var(--blue); }
   background: var(--field); border: 1px solid var(--line); transition: border-color .15s, background .15s; }
 .candidate-card:hover { border-color: rgba(10, 124, 255, .5); }
 .candidate-card.selected { border-color: var(--blue); background: rgba(10, 124, 255, .1); }
-.candidate-score { flex: none; width: 44px; height: 44px; border-radius: 10px; display: flex;
-  align-items: center; justify-content: center; font-weight: 700; font-size: 18px;
+.candidate-score { flex: none; position: relative; width: 44px; height: 60px; border-radius: 10px;
+  display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px;
   background: rgba(10, 124, 255, .16); color: var(--blue-deep); }
+.candidate-score img { display: none; position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; border-radius: 10px; background: var(--field-bg); }
+.candidate-score.has-poster img { display: block; }
+.candidate-score.has-poster { color: #fff; }
+.candidate-score-num { position: relative; z-index: 1; }
+.candidate-score.has-poster .candidate-score-num { position: absolute; left: 50%; bottom: 2px;
+  transform: translateX(-50%); min-width: 24px; height: 18px; padding: 0 3px; border-radius: 6px;
+  display: flex; align-items: center; justify-content: center; font-size: 11px;
+  background: rgba(10, 124, 255, .92); box-shadow: 0 1px 4px rgba(0,0,0,.3); }
 .candidate-main { min-width: 0; flex: 1; }
 .candidate-main p { margin: 3px 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .diff-head { font-weight: 600; font-size: 13px; margin-bottom: 8px; }

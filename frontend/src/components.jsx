@@ -1426,7 +1426,12 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
             {(result?.candidates || []).map((c, i) => (
               <div key={i} className={`candidate-card${selected?.external_id === c.external_id ? ' selected' : ''}`}
                 onClick={() => pickCandidate(c)}>
-                <div className="candidate-score">{Math.round(c.score)}</div>
+                <div className="candidate-score">
+                  {c.poster_url && <img src={c.poster_url} alt="" loading="lazy"
+                    onLoad={(e) => e.currentTarget.parentElement.classList.add('has-poster')}
+                    onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                  <span className="candidate-score-num">{Math.round(c.score)}</span>
+                </div>
                 <div className="candidate-main">
                   <strong>{c.title} <span className="muted small">{c.year}</span></strong>
                   <p className="muted small">{c.overview || '无简介'}</p>
