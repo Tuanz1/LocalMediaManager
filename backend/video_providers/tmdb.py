@@ -59,10 +59,10 @@ class TMDBProvider(VideoProvider):
         if cached:
             return cached
         if media_type == "movie":
-            append = "credits,images,release_dates"
+            append = "credits,images,release_dates,videos"
             path = f"/movie/{external_id}"
         else:
-            append = "credits,images,content_ratings,external_ids"
+            append = "credits,images,content_ratings,external_ids,videos"
             path = f"/tv/{external_id}"
         raw = self._get_json(API + path, params=self._params({"append_to_response": append}))
         detail = self._to_detail(raw, media_type)
@@ -135,6 +135,21 @@ class TMDBProvider(VideoProvider):
                         break
                 if detail.get("certification"):
                     break
+        # Trailers: expose YouTube trailers for the 预告片 tab.
+        videos = (raw.get("videos") or {}).get("results") or []
+        trailers = []
+        for v in videos:
+            if v.get("site") != "YouTube" or not v.get("key"):
+                continue
+            if v.get("type") not in ("Trailer", "Teaser"):
+                continue
+            trailers.append({
+                "name": v.get("name") or "",
+                "type": v.get("type") or "Trailer",
+                "url": f"https://www.youtube.com/watch?v={v['key']}",
+                "thumb": f"https://i.ytimg.com/vi/{v['key']}/hqdefault.jpg",
+            })
+        detail["trailers"] = trailers
         return detail
 
     def images(self, external_id, media_type="movie"):

@@ -3,7 +3,7 @@ import { api, deleteConfirm } from './api'
 import {
   FIELD_LABELS, Modal, TaskPanel, BatchModal, ScrapeModal, OrganizeModal,
   SettingsModal, DeleteModal, DuplicateModal, MarkScrapedModal, VideoScrapeModal,
-  applyTheme,
+  TvCompareModal, applyTheme,
 } from './components'
 import { Player, PlaylistModal } from './player'
 
@@ -35,6 +35,7 @@ function App() {
   const [detail, setDetail] = useState(null)
   const [form, setForm] = useState({})
   const [modal, setModal] = useState('')
+  const [tvCompare, setTvCompare] = useState(null)  // { externalId } — 剧集比较窗口
   const [taskId, setTaskId] = useState(null)
   const [toast, setToast] = useState('')
   const [queue, setQueue] = useState([])
@@ -43,6 +44,8 @@ function App() {
   const [expandedSeasons, setExpandedSeasons] = useState({})
   const [tvTrees, setTvTrees] = useState({})
   const [videoEditMode, setVideoEditMode] = useState(false)
+  const [videoDetailTab, setVideoDetailTab] = useState('info')  // info|cast|files|art|trailer
+  const [trailers, setTrailers] = useState([])
 
   const playQueue = (tracks, start = 0) => {
     if (!tracks?.length) return
@@ -132,7 +135,7 @@ function App() {
     setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '' })
     setSelectedIds([]); setDetail(null); setForm({})
     setExpandedShows({}); setExpandedSeasons({}); setTvTrees({})
-    setVideoEditMode(false)
+    setVideoEditMode(false); setVideoDetailTab('info')
   }, [mediaTab])
   useEffect(() => { loadTracks(1).catch((e) => setToast(e.message)) }, [selection, pageSize, sort, order, mediaTab])
 
@@ -172,6 +175,10 @@ function App() {
         setDetail(track)
         setForm({ ...track })
         setVideoEditMode(false)
+        setTrailers([])
+        api.mediaTrailers(id).then((r) => {
+          if (reqId === detailReqRef.current) setTrailers(r.trailers || [])
+        }).catch(() => {})
       }
     } catch (e) { if (reqId === detailReqRef.current) setToast(e.message) }
   }
@@ -569,42 +576,114 @@ function App() {
                   <p className="muted">{detail.year || '年份未知'} · {mediaTab === 'movie' ? '电影' : '电视节目'}</p>
                 </div>
               </div>
+              <div className="video-tabs">
+                {[['info', '影片信息'], ['cast', '演员'], ['files', '视频文件'], ['art', '艺术图'], ['trailer', '预告片']].map(([k, label]) => (
+                  <button key={k} className={`video-tab${videoDetailTab === k ? ' active' : ''}`}
+                    onClick={() => { setVideoDetailTab(k); setVideoEditMode(false) }}>{label}</button>
+                ))}
+              </div>
               <div className="detail-scroll">
-                {videoEditMode ? (
-                  <label className="stacked"><span>简介</span>
-                    <textarea rows="4" value={form.overview || ''} onChange={(e) => setForm({ ...form, overview: e.target.value })} />
-                  </label>
-                ) : (
-                  <><div className="section-head">简介</div><p className="muted small">{detail.overview || '暂无简介'}</p></>
+                {videoDetailTab === 'info' && (
+                  <>
+                    {videoEditMode ? (
+                      <label className="stacked"><span>简介</span>
+                        <textarea rows="4" value={form.overview || ''} onChange={(e) => setForm({ ...form, overview: e.target.value })} />
+                      </label>
+                    ) : (
+                      <><div className="section-head">简介</div><p className="muted small">{detail.overview || '暂无简介'}</p></>
+                    )}
+                    <div className="section-head">元数据{videoEditMode ? '（可编辑字段保存后受保护，自动刮削不会覆盖）' : ''}</div>
+                    <div className="form-grid">
+                      {[
+                        ['title', '标题'], ['original_title', '原题目'], ['year', '年份'],
+                        ['rating', '评分'], ['genres', '类型'], ['countries', '国家/地区'],
+                        ['languages', '语言'], ['studios', '工作室'], ['networks', '电视网'],
+                        ['status', '状态'], ['release_date', '首播日期'], ['tagline', '副标题'],
+                      ].map(([k, label]) => (
+                        <label key={k}><span>{label}</span>
+                          <input readOnly={!videoEditMode}
+                            value={form[k] ?? detail[k] ?? ''}
+                            onChange={videoEditMode ? (e) => setForm({ ...form, [k]: e.target.value }) : undefined} />
+                        </label>
+                      ))}
+                      <label><span>系列</span><input readOnly value={detail.franchise_id ? `#${detail.franchise_id}` : ''} /></label>
+                      <label><span>系列顺序</span><input readOnly value={detail.franchise_order || ''} /></label>
+                      <label><span>TMDB ID</span><input readOnly value={detail.tmdb_id || ''} /></label>
+                      <label><span>IMDb ID</span><input readOnly value={detail.imdb_id || ''} /></label>
+                      <label><span>TVDB ID</span><input readOnly value={detail.tvdb_id || ''} /></label>
+                      <label><span>剧集组</span><input readOnly value={detail.release_group || detail.networks || ''} /></label>
+                      <label><span>分级</span><input readOnly value={detail.certification || ''} /></label>
+                      <label><span>片长(分)</span><input readOnly value={detail.runtime || ''} /></label>
+                    </div>
+                    {mediaTab === 'tv' && (
+                      <div className="info-links">
+                        {detail.imdb_id && <a target="_blank" rel="noreferrer" href={`https://www.imdb.com/title/${detail.imdb_id}/`}>IMDb ↗</a>}
+                        {detail.tmdb_id && <a target="_blank" rel="noreferrer" href={`https://www.themoviedb.org/tv/${detail.tmdb_id}`}>TMDB ↗</a>}
+                        {detail.original_title && <span className="muted small">原名：{detail.original_title}</span>}
+                      </div>
+                    )}
+                    {detail.overview && mediaTab === 'tv' && (
+                      <><div className="section-head">幕后花絮</div><p className="muted small">{detail.overview}</p></>
+                    )}
+                  </>
                 )}
-                <div className="section-head">元数据{videoEditMode ? '（可编辑字段保存后受保护，自动刮削不会覆盖）' : ''}</div>
-                <div className="form-grid">
-                  {[
-                    ['title', '标题'], ['original_title', '原题目'], ['year', '年份'],
-                    ['rating', '评分'], ['genres', '类型'], ['countries', '国家/地区'],
-                    ['languages', '语言'], ['studios', '工作室'], ['networks', '电视网'],
-                    ['status', '状态'], ['release_date', '发行日期'], ['tagline', '副标题'],
-                  ].map(([k, label]) => (
-                    <label key={k}><span>{label}</span>
-                      <input readOnly={!videoEditMode}
-                        value={form[k] ?? detail[k] ?? ''}
-                        onChange={videoEditMode ? (e) => setForm({ ...form, [k]: e.target.value }) : undefined} />
-                    </label>
-                  ))}
-                  <label><span>系列</span><input readOnly value={detail.franchise_id ? `#${detail.franchise_id}` : ''} /></label>
-                  <label><span>系列顺序</span><input readOnly value={detail.franchise_order || ''} /></label>
-                  <label><span>TMDB ID</span><input readOnly value={detail.tmdb_id || ''} /></label>
-                  <label><span>IMDb ID</span><input readOnly value={detail.imdb_id || ''} /></label>
-                </div>
-                <div className="section-head">{mediaTab === 'movie' ? '文件' : '季与单集'}</div>
-                <div className="file-info">
-                  {(detail.files || []).map((f) => (
-                    <div key={f.id}><span>{f.resolution || f.format || '视频'}</span><b>{f.rel_path}</b></div>
-                  ))}
-                  {(detail.episodes || []).slice(0, 200).map((e) => (
-                    <div key={e.id}><span>S{e.season_number}E{e.episode_number}</span><b>{e.rel_path}</b></div>
-                  ))}
-                </div>
+
+                {videoDetailTab === 'cast' && (
+                  <table className="tmm-table detail-cast-table">
+                    <thead><tr><th>名称</th><th>角色</th></tr></thead>
+                    <tbody>
+                      {(detail.credits || []).map((c, i) => (
+                        <tr key={i}><td>{c.person_name || c.name}</td><td>{c.character_name || c.character || c.role_type || '演员'}</td></tr>
+                      ))}
+                      {!(detail.credits || []).length && <tr><td colSpan="2" className="muted">暂无演员信息，刮削后可显示</td></tr>}
+                    </tbody>
+                  </table>
+                )}
+
+                {videoDetailTab === 'files' && (
+                  <>
+                    <div className="section-head">{mediaTab === 'movie' ? '文件' : '季与单集'}</div>
+                    <div className="file-info">
+                      {(detail.files || []).map((f) => (
+                        <div key={f.id}><span>{f.resolution || f.format || '视频'}</span><b>{f.rel_path}</b></div>
+                      ))}
+                      {(detail.episodes || []).slice(0, 500).map((e) => (
+                        <div key={e.id}><span>S{e.season_number}E{e.episode_number} · {e.title || ''}</span><b>{e.rel_path}</b></div>
+                      ))}
+                      {!(detail.files || []).length && !(detail.episodes || []).length && <p className="muted small">暂无文件</p>}
+                    </div>
+                  </>
+                )}
+
+                {videoDetailTab === 'art' && (
+                  <div className="detail-art-grid">
+                    {detail.poster_path && <figure><img src={`/api/media/${detail.id}/poster`} alt="海报" /><figcaption>海报</figcaption></figure>}
+                    {(detail.images || []).map((im) => (
+                      <figure key={im.id}>
+                        <img src={`/api/media/${detail.id}/image/${im.id}`} loading="lazy"
+                          alt={im.image_type || '图片'} />
+                        <figcaption>{{ poster: '海报', fanart: '背景图', banner: '横幅', thumb: '分集剧照', other: '图片' }[im.image_type] || im.image_type || '图片'}</figcaption>
+                      </figure>
+                    ))}
+                    {!detail.poster_path && !(detail.images || []).length && <p className="muted small">暂无图片，刮削后可显示</p>}
+                  </div>
+                )}
+
+                {videoDetailTab === 'trailer' && (
+                  <div className="detail-trailer-grid">
+                    {trailers.map((t, i) => (
+                      <a key={i} className="trailer-card" href={t.url} target="_blank" rel="noreferrer">
+                        {t.thumb
+                          ? <img src={t.thumb} alt="" loading="lazy"
+                              onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                          : <div className="no-thumb">▶</div>}
+                        <span>{t.name || t.type}</span>
+                        <small>{t.type}</small>
+                      </a>
+                    ))}
+                    {!trailers.length && <p className="muted small">暂无预告片（需要配置 TMDB 数据源）</p>}
+                  </div>
+                )}
               </div>
               <div className="detail-actions">
                 {videoEditMode ? <>
@@ -638,7 +717,11 @@ function App() {
       {modal === 'delete' && <DeleteModal tracks={result.items.filter((t) => selectedIds.includes(t.id))} onClose={() => setModal('')} onConfirm={deleteIds} />}
       {modal === 'duplicates' && <DuplicateModal onClose={() => setModal('')} onConfirm={deleteIds} />}
       {modal === 'playlists' && <PlaylistModal selectedIds={selectedIds} allTracks={result.items} onClose={() => setModal('')} onPlay={playQueue} onStarted={startTask} />}
-      {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail} onClose={() => setModal('')} onDone={afterTask} />}
+      {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail}
+        onClose={() => setModal('')} onDone={afterTask}
+        onCompare={(externalId) => setTvCompare({ externalId: externalId || '' })} />}
+      {tvCompare && detail && <TvCompareModal media={detail} initialExternalId={tvCompare.externalId}
+        onClose={() => setTvCompare(null)} onDone={afterTask} />}
       {queue.length > 0 && <Player queue={queue} index={queueIndex} onIndexChange={setQueueIndex} onQueueChange={(nq, ni) => { setQueue(nq); setQueueIndex(Math.max(0, ni)) }} />}
     </div>
   )

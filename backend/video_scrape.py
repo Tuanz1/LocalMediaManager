@@ -354,3 +354,95 @@ def media_detail_diff(media_id, provider_name, external_id):
         "images": images,
         "locked_fields": sorted(locks),
     }
+
+
+# ---- TV 剧集比较：本地文件与 provider 剧集列表按 季/集 对齐 ----
+_GROUP_RE = re.compile(r"\[([^\]]+)\]")
+
+
+def _release_group(rel_path):
+    """Best-effort extraction of a release group from a filename."""
+    if not rel_path:
+        return ""
+    tags = _GROUP_RE.findall(rel_path)
+    return tags[0] if tags else ""
+
+
+def tv_compare(media_id, provider_name="tmdb", external_id=""):
+    """Build a 季/集 mapping between local episode files and provider metadata.
+
+    Returns rows keyed by (season, episode) with local file info and remote
+    episode metadata so the UI can show a side-by-side comparison table.
+    """
+    with connect() as conn:
+        media = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
+        if not media:
+            raise ValueError("影视条目不存在")
+        media = dict(media)
+        local_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM tv_episodes WHERE title_id=? ORDER BY season_number, episode_number, id",
+            (media_id,),
+        ).fetchall()]
+
+    settings = get_settings()
+    provider = vp.get_provider(provider_name or "tmdb", settings)
+    if not provider:
+        raise RuntimeError("没有可用的刮削源")
+
+    # Prefer an explicit external id; otherwise fall back to the stored tmdb_id.
+    ext = external_id or media.get("tmdb_id") or ""
+    detail = provider.detail(str(ext), "tv") if ext else {}
+
+    remote = {}
+    for season in (detail or {}).get("seasons") or []:
+        sn = season.get("season_number")
+        if sn is None:
+            continue
+        for ep in season.get("episodes") or []:
+            en = ep.get("episode_number")
+            if en is None:
+                continue
+            remote[(sn, en)] = ep
+
+    local = {}
+    for row in local_rows:
+        key = (row.get("season_number") or 0, row.get("episode_number") or 0)
+        local.setdefault(key, []).append(row)
+
+    keys = sorted(set(remote) | set(local))
+    rows = []
+    for sn, en in keys:
+        r = remote.get((sn, en)) or {}
+        files = local.get((sn, en)) or []
+        f = files[0] if files else {}
+        rows.append({
+            "season": sn,
+            "episode": en,
+            "air_date": r.get("air_date") or f.get("air_date") or "",
+            "title": r.get("name") or f.get("title") or "",
+            "remote_title": r.get("name") or "",
+            "local_title": f.get("title") or "",
+            "file_name": f.get("rel_path") or "",
+            "group": _release_group(f.get("rel_path") or ""),
+            "tmdb_episode_id": str(r.get("id") or ""),
+            "local_id": f.get("id"),
+            "local_count": len(files),
+            "matched": bool(r and files),
+            "local_only": bool(files and not r),
+            "remote_only": bool(r and not files),
+        })
+
+    return {
+        "media_id": media_id,
+        "provider": provider.name,
+        "external_id": str(ext),
+        "show_title": (detail or {}).get("title") or media.get("title") or "",
+        "rows": rows,
+        "stats": {
+            "local": len(local_rows),
+            "remote": len(remote),
+            "matched": sum(1 for x in rows if x["matched"]),
+            "local_only": sum(1 for x in rows if x["local_only"]),
+            "remote_only": sum(1 for x in rows if x["remote_only"]),
+        },
+    }

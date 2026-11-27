@@ -533,6 +533,24 @@ def media_poster(media_id: int):
     return Response(content=_PLACEHOLDER_PNG, media_type="image/png")
 
 
+@app.get("/api/media/{media_id}/image/{image_id}")
+def media_image(media_id: int, image_id: int):
+    """Serve a locally stored artwork file (fanart / thumbnails) by image id."""
+    try:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT local_path, source_url FROM media_images WHERE id=? AND owner_id=?",
+                (image_id, media_id),
+            ).fetchone()
+        if row and row["local_path"]:
+            path = Path(row["local_path"])
+            if path.is_file():
+                return FileResponse(path)
+    except (sqlite3.Error, OSError):
+        pass
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png")
+
+
 @app.get("/api/media/{media_id}/technical")
 def media_technical(media_id: int):
     with connect() as conn:
@@ -577,6 +595,17 @@ class VideoApplyIn(BaseModel):
 
 class VideoEditIn(BaseModel):
     updates: dict = {}
+
+
+class TvCompareIn(BaseModel):
+    media_id: int
+    provider: str = "tmdb"
+    external_id: str = ""
+
+
+class TvCompareApplyIn(BaseModel):
+    media_id: int
+    mappings: list = []
 
 
 @app.post("/api/scrape/video/search")
@@ -636,6 +665,32 @@ def video_apply(body: VideoApplyIn):
         raise HTTPException(400, str(exc))
     except Exception as exc:
         raise HTTPException(500, f"写入失败：{exc}")
+
+
+@app.post("/api/scrape/tv/compare")
+def tv_compare(body: TvCompareIn):
+    """Compare local episode files against the provider's episode list."""
+    try:
+        import video_scrape
+        return video_scrape.tv_compare(
+            body.media_id, body.provider or "tmdb", body.external_id
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"剧集比较失败：{exc}")
+
+
+@app.post("/api/scrape/tv/compare/apply")
+def tv_compare_apply(body: TvCompareApplyIn):
+    """Write confirmed 季/集 mappings back to local episodes."""
+    try:
+        import tv_compare_write
+        return tv_compare_write.apply_compare(body.media_id, body.mappings)
+    except Exception as exc:
+        raise HTTPException(500, f"写入剧集映射失败：{exc}")
 
 
 @app.put("/api/media/{media_id}")
@@ -1172,6 +1227,31 @@ def stats():
     result = row_to_dict(row)
     result["formats"] = [dict(f) for f in formats]
     return result
+
+
+@app.get("/api/media/{media_id}/trailers")
+def media_trailers(media_id: int):
+    """Fetch trailers live from the configured provider using the stored ID."""
+    import video_providers as vp
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT tmdb_id, media_type FROM media_titles WHERE id=?", (media_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "影视条目不存在")
+    ext = row["tmdb_id"]
+    if not ext:
+        return {"trailers": []}
+    settings = get_settings()
+    provider = vp.active_provider(settings)
+    if not provider:
+        return {"trailers": []}
+    mtype = row["media_type"] or "movie"
+    try:
+        detail = provider.detail(str(ext), mtype)
+        return {"trailers": (detail or {}).get("trailers") or []}
+    except Exception:
+        return {"trailers": []}
 
 
 if FRONTEND_DIST.is_dir():

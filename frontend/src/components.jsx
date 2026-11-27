@@ -1331,7 +1331,7 @@ export function StatsModal({ onClose }) {
 }
 
 // 影视刮削弹窗（M2）：搜索候选 → 差异确认 → 写入
-export function VideoScrapeModal({ media, onClose, onDone }) {
+export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
   const [query, setQuery] = useState(media.title || '')
   const [result, setResult] = useState(null)
   const [diff, setDiff] = useState(null)
@@ -1471,6 +1471,15 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
                   <div className="tmm-overview">{detail.overview || selected.overview || '无简介'}</div>
                 </div>
               </div>
+              {media.media_type === 'tv' && (
+                <div className="tmm-tvinfo">
+                  <span>首播 {selected.release_date || selected.year || '-'}</span>
+                  <span>季数 {(detail.seasons || []).length || '-'}</span>
+                  <span>集数 {(detail.seasons || []).reduce((n, s) => n + (s.episodes || []).length, 0) || '-'}</span>
+                  {detail.networks?.[0] && <span>电视网 {typeof detail.networks[0] === 'string' ? detail.networks[0] : detail.networks[0].name}</span>}
+                  {detail.status && <span>状态 {detail.status}</span>}
+                </div>
+              )}
               <table className="tmm-table tmm-credits">
                 <thead><tr><th>名称</th><th>角色</th></tr></thead>
                 <tbody>
@@ -1483,6 +1492,13 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
                   {!cast.length && !crew.length && <tr><td colSpan="2" className="muted">暂无演职员信息</td></tr>}
                 </tbody>
               </table>
+              <div className="tmm-detail-actions">
+                <button className="btn subtle small-btn" title="查看海报">海报</button>
+                <button className="btn subtle small-btn" title="按播出顺序查看">显示顺序</button>
+                {media.media_type === 'tv' && onCompare && (
+                  <button className="btn small-btn" onClick={() => onCompare(selected.external_id)}>比较</button>
+                )}
+              </div>
             </>
           ) : (
             <div className="empty-detail">从左侧选择一个搜索结果查看详情</div>
@@ -1523,6 +1539,125 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
       <div className="modal-actions">
         <button className="btn subtle" onClick={onClose}>取消</button>
         <button className="btn" disabled={busy || !selected || (!Object.values(fieldSel).some(Boolean) && !Object.values(imageSel).some(Boolean))} onClick={doApply}>确定</button>
+      </div>
+    </Modal>
+  )
+}
+
+// tMM 电视节目："将本地文件与可用剧集列表进行比较"
+export function TvCompareModal({ media, initialExternalId = '', onClose, onDone }) {
+  const [data, setData] = useState(null)
+  const [sortBy, setSortBy] = useState('air')  // air | file
+  const [checked, setChecked] = useState({})   // local_id -> bool
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+
+  const load = async () => {
+    setBusy(true); setMsg('')
+    try {
+      const res = await api.tvCompare({
+        media_id: media.id, provider: 'tmdb', external_id: initialExternalId || '',
+      })
+      setData(res)
+      const init = {}
+      ;(res.rows || []).forEach((r) => {
+        if (r.local_id && (r.matched || r.local_only)) init[r.local_id] = true
+      })
+      setChecked(init)
+    } catch (e) { setMsg(e.message) }
+    finally { setBusy(false) }
+  }
+  useEffect(() => { load() }, [])
+
+  const rows = React.useMemo(() => {
+    const list = [...(data?.rows || [])]
+    if (sortBy === 'file') {
+      list.sort((a, b) => (a.file_name || '').localeCompare(b.file_name || '', 'zh'))
+    } else {
+      list.sort((a, b) => (a.season - b.season) || (a.episode - b.episode))
+    }
+    return list
+  }, [data, sortBy])
+
+  const toggleRow = (id) => setChecked((s) => ({ ...s, [id]: !s[id] }))
+  const toggleAll = () => {
+    const ids = rows.filter((r) => r.local_id).map((r) => r.local_id)
+    const allOn = ids.length && ids.every((id) => checked[id])
+    setChecked(Object.fromEntries(ids.map((id) => [id, !allOn])))
+  }
+  const selectedCount = Object.values(checked).filter(Boolean).length
+
+  const apply = async () => {
+    const mappings = rows
+      .filter((r) => r.local_id && checked[r.local_id])
+      .map((r) => ({
+        local_id: r.local_id, season: r.season, episode: r.episode,
+        title: r.remote_title || r.local_title, air_date: r.air_date,
+        tmdb_episode_id: r.tmdb_episode_id,
+      }))
+    if (!mappings.length) { setMsg('请先勾选要应用的剧集'); return }
+    setBusy(true); setMsg('')
+    try {
+      const res = await api.tvCompareApply({ media_id: media.id, mappings })
+      setMsg(`已更新 ${res.updated} 集`)
+      await onDone?.()
+      setTimeout(() => onClose(), 600)
+    } catch (e) { setMsg(e.message) }
+    finally { setBusy(false) }
+  }
+
+  const s = data?.stats || {}
+  return (
+    <Modal title="将本地文件与可用剧集列表进行比较" onClose={onClose}
+      wide className="compare-modal">
+      {busy && <p className="muted small">处理中…</p>}
+      {msg && <p className="hint-text">{msg}</p>}
+      <div className="compare-head">
+        <div className="compare-summary muted small">
+          本地 {s.local || 0} 集 · 在线 {s.remote || 0} 集 · 已匹配 {s.matched || 0}
+          {s.local_only ? ` · 仅本地 ${s.local_only}` : ''}
+          {s.remote_only ? ` · 仅在线 ${s.remote_only}` : ''}
+        </div>
+        <div className="compare-controls">
+          <button className="btn subtle small-btn" onClick={toggleAll}>
+            {selectedCount ? `取消全选 (${selectedCount})` : '全选'}
+          </button>
+          <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} title="排序方式">
+            <option value="air">播出顺序</option>
+            <option value="file">文件顺序</option>
+          </select>
+        </div>
+      </div>
+      <div className="compare-table-wrap">
+        <table className="tmm-table compare-table">
+          <thead><tr>
+            <th className="tmm-check-col"></th>
+            <th>季</th><th>集</th><th>播出时间</th>
+            <th>文件名</th><th>标题</th><th>剧集组</th>
+          </tr></thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={`${r.season}-${r.episode}`}
+                className={`${!r.local_id ? 'remote-only' : ''}${r.local_only ? 'local-only' : ''}`}>
+                <td className="tmm-check-col">
+                  {r.local_id && <input type="checkbox" checked={!!checked[r.local_id]}
+                    onChange={() => toggleRow(r.local_id)} />}
+                </td>
+                <td>{r.season}</td>
+                <td>{r.episode}</td>
+                <td>{r.air_date || '-'}</td>
+                <td className="compare-file" title={r.file_name}>{r.file_name || <span className="muted">（无本地文件）</span>}</td>
+                <td>{r.remote_title || r.local_title || '-'}</td>
+                <td>{r.group || '-'}</td>
+              </tr>
+            ))}
+            {!rows.length && !busy && <tr><td colSpan="7" className="muted">暂无可比较的剧集</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <div className="modal-actions">
+        <button className="btn subtle" onClick={onClose}>取消</button>
+        <button className="btn" disabled={busy || !selectedCount} onClick={apply}>应用选中映射</button>
       </div>
     </Modal>
   )
