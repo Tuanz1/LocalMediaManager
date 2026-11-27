@@ -1515,7 +1515,7 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
 
       <div className="modal-actions">
         <button className="btn subtle" onClick={onClose}>取消</button>
-        <button className="btn" disabled={busy || !selected || !Object.values(fieldSel).some(Boolean)} onClick={doApply}>确定</button>
+        <button className="btn" disabled={busy || !selected || (!Object.values(fieldSel).some(Boolean) && !Object.values(imageSel).some(Boolean))} onClick={doApply}>确定</button>
       </div>
     </Modal>
   )

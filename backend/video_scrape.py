@@ -288,13 +288,20 @@ def media_detail_diff(media_id, provider_name, external_id):
             cur_s, new_s = str(cur or ""), str(new or "")
         else:
             cur_s, new_s = str(cur or ""), str(new or "")
-        if cur_s == new_s and key not in locks:
+        # Show every field that carries a value from the provider, even when it
+        # matches the current value. Otherwise already-scraped items produce an
+        # empty diff and the "confirm" button can never be enabled. Locked
+        # fields stay listed (with a warning) but are not selected by default.
+        if not new_s and not cur_s:
             continue
+        locked = key in locks
+        changed = cur_s != new_s
         fields.append({
             "key": key, "label": label,
             "current": cur_s, "incoming": new_s,
-            "locked": key in locks,
-            "selected": key not in locks and bool(new_s),
+            "locked": locked,
+            "changed": changed,
+            "selected": bool(new_s) and not (locked and not changed),
         })
 
     image_base = "https://image.tmdb.org/t/p/"
