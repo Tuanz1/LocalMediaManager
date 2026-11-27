@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { api, deleteConfirm } from './api'
 
 export const FIELD_LABELS = {
@@ -1343,32 +1343,39 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
   const [wantNfo, setWantNfo] = useState(true)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
+  // Only the newest search/pick may update state; stale responses are dropped
+  // so switching candidates never shows the previously selected item's detail.
+  const reqRef = useRef(0)
 
   const doSearch = async (q) => {
+    const reqId = ++reqRef.current
     setBusy(true); setMsg('')
     try {
       const res = await api.videoScrapeSearch({ media_id: media.id, query: q || '' })
+      if (reqId !== reqRef.current) return
       setResult(res); setSelected(null); setDiff(null)
       if (res.is_mock) setMsg('当前未配置 TMDB API Key，正在使用离线示例数据演示流程。可在设置中填入 Key 刮削真实元数据。')
-    } catch (e) { setMsg(e.message) }
-    finally { setBusy(false) }
+    } catch (e) { if (reqId === reqRef.current) setMsg(e.message) }
+    finally { if (reqId === reqRef.current) setBusy(false) }
   }
 
   useEffect(() => { doSearch(media.title || '') }, [])
 
   const pickCandidate = async (cand) => {
+    const reqId = ++reqRef.current
     setSelected(cand); setBusy(true); setMsg('')
     try {
       const d = await api.videoScrapeDetail({
         media_id: media.id, provider: result.provider, external_id: cand.external_id,
       })
+      if (reqId !== reqRef.current) return
       setDiff(d)
       const init = {}; const IMG = {}
       (d.fields || []).forEach((f) => { init[f.key] = !!f.selected })
       (d.images || []).forEach((i) => { IMG[i.key] = !!i.selected })
       setFieldSel(init); setImageSel(IMG)
-    } catch (e) { setMsg(e.message) }
-    finally { setBusy(false) }
+    } catch (e) { if (reqId === reqRef.current) setMsg(e.message) }
+    finally { if (reqId === reqRef.current) setBusy(false) }
   }
 
   const doApply = async () => {

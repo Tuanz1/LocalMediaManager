@@ -157,19 +157,23 @@ function App() {
     } catch (e) { setToast(`主题保存失败：${e.message}`) }
   }
 
+  const detailReqRef = useRef(0)
   const openTrack = async (id) => {
+    const reqId = ++detailReqRef.current
     try {
       if (mediaTab === 'music') {
         const track = await api.track(id)
+        if (reqId !== detailReqRef.current) return
         setDetail(track)
         setForm({ ...track.current_tags })
       } else {
         const track = await api.mediaDetail(id)
+        if (reqId !== detailReqRef.current) return
         setDetail(track)
         setForm({ ...track })
         setVideoEditMode(false)
       }
-    } catch (e) { setToast(e.message) }
+    } catch (e) { if (reqId === detailReqRef.current) setToast(e.message) }
   }
 
   const startTask = (id) => {
@@ -634,7 +638,7 @@ function App() {
       {modal === 'delete' && <DeleteModal tracks={result.items.filter((t) => selectedIds.includes(t.id))} onClose={() => setModal('')} onConfirm={deleteIds} />}
       {modal === 'duplicates' && <DuplicateModal onClose={() => setModal('')} onConfirm={deleteIds} />}
       {modal === 'playlists' && <PlaylistModal selectedIds={selectedIds} allTracks={result.items} onClose={() => setModal('')} onPlay={playQueue} onStarted={startTask} />}
-      {modal === 'videoscrape' && detail && <VideoScrapeModal media={detail} onClose={() => setModal('')} onDone={afterTask} />}
+      {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail} onClose={() => setModal('')} onDone={afterTask} />}
       {queue.length > 0 && <Player queue={queue} index={queueIndex} onIndexChange={setQueueIndex} onQueueChange={(nq, ni) => { setQueue(nq); setQueueIndex(Math.max(0, ni)) }} />}
     </div>
   )
