@@ -43,8 +43,16 @@ class VideoProvider:
         self._limiter = RateLimiter(20)
 
     def _client(self, headers=None):
+        # Optional per-app proxy: httpx does not read macOS system proxy
+        # settings, so scraping needs an explicit address when TMDB is blocked.
+        proxy = (self.settings.get("video_proxy") or "").strip()
+        kwargs = {}
+        if proxy:
+            if "://" not in proxy:
+                proxy = "http://" + proxy
+            kwargs["proxy"] = proxy
         return httpx.Client(timeout=15, follow_redirects=True,
-                            headers={"User-Agent": UA, **(headers or {})})
+                            headers={"User-Agent": UA, **(headers or {})}, **kwargs)
 
     def _get_json(self, url, params=None, headers=None, retries=3):
         """GET with rate limiting and exponential backoff on 429/5xx."""

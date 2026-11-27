@@ -44,6 +44,8 @@ DEFAULT_SETTINGS = {
     "tmdb_language": "zh-CN",
     "tmdb_region": "CN",
     "video_provider_order": "tmdb,imdb",
+    # 刮削专用代理（http://127.0.0.1:7897）。留空则直连；不影响浏览器访问本机服务。
+    "video_proxy": "",
     # 自动刮削接受候选的最低分（0-100）。无年份条目会按可用维度重新标定。
     "video_match_threshold": "80",
     # 分级取哪个/哪些地区，逗号分隔，按顺序命中即用。

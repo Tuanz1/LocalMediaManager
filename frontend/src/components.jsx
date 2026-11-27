@@ -992,7 +992,7 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
     <>
       <div className="settings-section">
         <strong>TMDB（主刮削源）</strong>
-        <span className="muted small">API Key 需自行到 themoviedb.org 申请；留空时自动使用离线示例数据演示刮削流程。密钥仅保存在本机。</span>
+        <span className="muted small">API Key 需自行到 themoviedb.org 申请；未配置时仅可预览，不会写入示例数据。密钥仅保存在本机。</span>
         <label className="stacked"><span>API Key{form.tmdb_api_key_configured === '1' && form.tmdb_api_key === '********' ? '（已配置，留空不修改）' : ''}</span>
           <input type="password" value={form.tmdb_api_key === '********' ? '' : (form.tmdb_api_key || '')}
             placeholder={form.tmdb_api_key_configured === '1' ? '已配置，输入新 Key 可替换' : '粘贴 TMDB API Key'}
@@ -1028,7 +1028,11 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
           <input value={form.certification_country || 'CN,US'}
             onChange={(e) => setForm({ ...form, certification_country: e.target.value })} placeholder="CN,US" />
         </label>
-        <span className="muted small">低于分数线的候选会跳过，仅保留供人工确认；手动编辑过的字段自动锁定，不被覆盖。无年份条目按可用维度折算分数。</span>
+        <label className="stacked"><span>刮削代理（可选）</span>
+          <input value={form.video_proxy || ''}
+            onChange={(e) => setForm({ ...form, video_proxy: e.target.value })} placeholder="http://127.0.0.1:7897" />
+        </label>
+        <span className="muted small">国内网络可能无法直连 TMDB。填入本地代理地址后，仅刮削请求走代理，不影响浏览器访问本机服务。低于分数线的候选会跳过，仅保留供人工确认；手动编辑过的字段自动锁定，不被覆盖。</span>
       </div>
     </>
   )
