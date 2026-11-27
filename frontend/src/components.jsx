@@ -1021,7 +1021,7 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
         <strong>刮削与写入</strong>
         {checkField('generate_nfo', '刮削时生成 NFO（Emby 规范）')}
         <label className="stacked"><span>匹配接受分数线（0-100）</span>
-          <input type="number" min="0" max="100" value={form.video_match_threshold || '80'}
+          <input type="number" min="0" max="100" value={form.video_match_threshold || '75'}
             onChange={(e) => setForm({ ...form, video_match_threshold: e.target.value })} />
         </label>
         <label className="stacked"><span>分级国家（逗号分隔，按顺序命中）</span>

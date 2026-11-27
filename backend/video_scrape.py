@@ -63,6 +63,25 @@ def clean_search_title(value):
     return value
 
 
+def search_query_variants(local, media=None):
+    """Return progressively simpler search strings.
+
+    TMDB full-text search often returns zero hits when a year is appended,
+    while the bare title matches perfectly.  Try the composed query first,
+    then the cleaned title with the year stripped, then original/local titles.
+    """
+    media = media or {}
+    raw = [local.get("query"), local.get("clean_title"),
+           media.get("title"), media.get("original_title")]
+    out = []
+    for value in raw:
+        q = clean_search_title(value or "")
+        q = re.sub(r"\s+(?:19|20)\d{2}$", "", q).strip()
+        if q and q.lower() not in [x.lower() for x in out]:
+            out.append(q)
+    return out
+
+
 def build_query(media_row):
     """Build (query, year, imdb_id, season_count) from a media_titles row."""
     row = media_row or {}
@@ -192,14 +211,21 @@ def search_media(media_id, query=None, provider_name=None, limit=20):
     provider = vp.get_provider(provider_name, settings) if provider_name else provider_for_settings(settings)
     if not provider:
         raise RuntimeError("没有可用的刮削源")
-    candidates = provider.search(local["query"], media.get("media_type"), limit=limit)
+    queries = search_query_variants(local, media)
+    used_query = local["query"]
+    candidates = []
+    for q in queries:
+        used_query = q
+        candidates = provider.search(q, media.get("media_type"), limit=limit)
+        if candidates:
+            break
     ranked = ranked_candidates(local, candidates)
     return {
         "media_id": media_id,
         "media_type": media.get("media_type"),
         "provider": provider.name,
         "is_mock": bool(getattr(provider, "is_mock", False)),
-        "query": local["query"],
+        "query": used_query,
         "candidates": ranked,
     }
 

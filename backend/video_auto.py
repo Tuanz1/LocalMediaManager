@@ -71,7 +71,11 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
             local = vs.build_query(media)
             local["media_type"] = media.get("media_type")
             local["tmdb_language"] = settings.get("tmdb_language")
-            candidates = provider.search(local["query"], media.get("media_type"), limit=10)
+            candidates = []
+            for q in vs.search_query_variants(local, media):
+                candidates = provider.search(q, media.get("media_type"), limit=10)
+                if candidates:
+                    break
             ranked = vs.ranked_candidates(local, candidates)
             if not ranked:
                 failed += 1

@@ -165,6 +165,19 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
         fields = {k: v for k, v in fields.items() if k in selected}
     fields = _filter_by_locks(fields, locks, force)
 
+    # External IDs are not part of the visible diff fields, so persist them
+    # from the incoming payload / provider detail on every real scrape.
+    detail = detail or {}
+    ext_values = {
+        "tmdb_id": (incoming or {}).get("tmdb_id")
+        or (detail.get("external_id") if (options.get("provider") == "tmdb" or detail.get("provider") == "tmdb") else ""),
+        "imdb_id": (incoming or {}).get("imdb_id") or detail.get("imdb_id"),
+        "tvdb_id": (incoming or {}).get("tvdb_id") or detail.get("tvdb_id"),
+    }
+    for key, value in ext_values.items():
+        if value and key not in locks:
+            fields[key] = str(value)
+
     # Normalize list values for storage.
     for key in ("genres", "countries", "languages", "studios", "networks"):
         if key in fields and isinstance(fields[key], list):
@@ -226,6 +239,16 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
                 cover_updates["fanart_path"] = written
             elif name == "banner.jpg":
                 cover_updates["banner_path"] = written
+        # The artwork file may already exist from tMM/Emby and was skipped;
+        # still point the DB at it so the UI can show a poster.
+        art_root, _ = video_artwork._media_root(media_type, media_id)
+        if art_root:
+            for field, filename in (("poster_path", "poster.jpg"),
+                                    ("fanart_path", "fanart.jpg"),
+                                    ("banner_path", "banner.jpg")):
+                candidate = art_root / filename
+                if field not in cover_updates and candidate.is_file():
+                    cover_updates[field] = str(candidate)
         if cover_updates:
             with connect() as conn:
                 cols = ", ".join(f"{k}=?" for k in cover_updates)

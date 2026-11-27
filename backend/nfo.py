@@ -177,7 +177,15 @@ def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrit
         written.append(str(path))
 
     if media_type == "movie":
-        write(root / "movie.nfo", build_movie_nfo(meta, detail))
+        # Match tinyMediaManager's {video filename}.nfo convention.  Writing
+        # movie.nfo next to an existing tMM NFO would leave Emby with two
+        # conflicting NFOs in the same directory.
+        target = root / "movie.nfo"
+        if sample:
+            candidate = Path(sample).with_suffix(".nfo")
+            if candidate.parent == root:
+                target = candidate
+        write(target, build_movie_nfo(meta, detail))
     else:
         write(root / "tvshow.nfo", build_tvshow_nfo(meta, detail))
         # Map season/episode numbers to the real on-disk filenames so episode

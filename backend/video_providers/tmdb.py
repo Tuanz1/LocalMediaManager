@@ -40,9 +40,10 @@ class TMDBProvider(VideoProvider):
         if not q:
             return []
         path = "/search/movie" if media_type == "movie" else "/search/tv"
+        # Do NOT send region here: TMDB then returns the local (sometimes
+        # re-release) date instead of the original release year, which wrecks
+        # year-based match scoring. Region is only useful for certifications.
         extra = {"query": q, "page": 1}
-        if media_type == "movie" and self.region:
-            extra["region"] = self.region
         data = self._get_json(API + path, params=self._params(extra))
         results = (data or {}).get("results") or []
         out = []
