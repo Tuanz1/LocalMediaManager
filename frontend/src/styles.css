@@ -718,8 +718,10 @@ input[type=range] { accent-color: var(--blue); }
 .tmm-table tbody tr { cursor: pointer; }
 .tmm-table tbody tr:hover { background: var(--row-hover); }
 .tmm-table tbody tr.active { background: var(--row-active); }
-.tmm-table th:nth-child(2), .tmm-table td:nth-child(2) { width: 60px; }
-.tmm-table th:nth-child(3), .tmm-table td:nth-child(3) { width: 90px; color: var(--muted); }
+.tmm-table th:nth-child(3), .tmm-table td:nth-child(3) { width: 60px; }
+.tmm-table th:nth-child(4), .tmm-table td:nth-child(4) { width: 90px; color: var(--muted); }
+.tmm-check-col { width: 26px !important; padding: 5px 4px !important; text-align: center; }
+.tmm-check-col input { cursor: pointer; }
 .tmm-score { display: inline-block; margin-left: 4px; padding: 0 4px; border-radius: 4px; font-size: 10px;
   background: rgba(10,124,255,.14); color: var(--blue-deep); }
 .tmm-detail { padding: 0; }

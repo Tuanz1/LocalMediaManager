@@ -1427,16 +1427,23 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
       <div className="tmm-main">
         <div className="tmm-results">
           <table className="tmm-table">
-            <thead><tr><th>搜索结果</th><th>年份</th><th>数据库编号</th></tr></thead>
+            <thead><tr><th className="tmm-check-col"></th><th>搜索结果</th><th>年份</th><th>数据库编号</th></tr></thead>
             <tbody>
-              {(result?.candidates || []).map((c, i) => (
-                <tr key={i} className={selected?.external_id === c.external_id ? 'active' : ''}
-                  onClick={() => pickCandidate(c)}>
-                  <td>{c.title} <span className="tmm-score">{Math.round(c.score)}</span></td>
-                  <td>{c.year || '-'}</td>
-                  <td>{c.external_id}</td>
-                </tr>
-              ))}
+              {(result?.candidates || []).map((c, i) => {
+                const isActive = selected?.external_id === c.external_id
+                return (
+                  <tr key={i} className={isActive ? 'active' : ''} onClick={() => pickCandidate(c)}>
+                    <td className="tmm-check-col">
+                      <input type="checkbox" checked={isActive}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => pickCandidate(c)} />
+                    </td>
+                    <td>{c.title} <span className="tmm-score">{Math.round(c.score)}</span></td>
+                    <td>{c.year || '-'}</td>
+                    <td>{c.external_id}</td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
           {!result?.candidates?.length && <p className="muted small" style={{ padding: 12 }}>没有找到候选，换个关键词试试。</p>}
