@@ -25,29 +25,9 @@ def list_providers():
     return sorted(PROVIDERS.keys())
 
 
-def cache_get(key):
-    """Read a cached detail payload if it is younger than CACHE_TTL."""
-    path = CACHE_DIR / (key.replace("/", "_").replace(":", "_") + ".json")
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        if time.time() - payload.get("_cached_at", 0) > CACHE_TTL:
-            return None
-        return payload.get("data")
-    except Exception:
-        return None
-
-
-def cache_set(key, value):
-    try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        path = CACHE_DIR / (key.replace("/", "_").replace(":", "_") + ".json")
-        path.write_text(
-            json.dumps({"_cached_at": time.time(), "data": value}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
-
+# cache_get / cache_set are implemented in .cache; do not redefine them here.
+# The previous duplicates shadowed the real implementation without importing
+# json/time, so every read/write silently failed and the 7-day cache never worked.
 
 def get_provider(name, settings=None):
     """Factory. Falls back to mock when a provider cannot be instantiated."""

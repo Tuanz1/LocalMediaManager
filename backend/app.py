@@ -507,6 +507,19 @@ def media_detail(media_id: int):
     return data
 
 
+@app.get("/api/media/{media_id}/poster")
+def media_poster(media_id: int):
+    """Serve the locally downloaded poster for list/thumbnail display."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT poster_path FROM media_titles WHERE id=?", (media_id,)
+        ).fetchone()
+    path = Path(row["poster_path"]) if row and row["poster_path"] else None
+    if not path or not path.is_file():
+        raise HTTPException(404, "该条目还没有本地海报")
+    return FileResponse(path, media_type="image/jpeg")
+
+
 @app.get("/api/media/{media_id}/technical")
 def media_technical(media_id: int):
     with connect() as conn:
@@ -606,6 +619,8 @@ def video_apply(body: VideoApplyIn):
         )
     except ValueError as exc:
         raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
     except Exception as exc:
         raise HTTPException(500, f"写入失败：{exc}")
 
@@ -623,7 +638,7 @@ def video_edit(media_id: int, body: VideoEditIn):
 
 class VideoAutoIn(BaseModel):
     media_type: str = ""
-    min_score: float = 80
+    min_score: float = 0  # 0 = use settings.video_match_threshold
     download_images: bool = True
     generate_nfo: bool = True
 

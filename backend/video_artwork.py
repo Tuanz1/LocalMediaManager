@@ -1,6 +1,7 @@
 """Artwork download and NFO generation for video titles (design §8)."""
 import hashlib
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -31,8 +32,15 @@ def _media_root(media_type, media_id):
         return None, None
     sample = Path(f["path"])
     # Movie: the file's own parent is the title directory.
-    # TV: the show directory is above the season folder -> parent.parent.
-    root = sample.parent if media_type == "movie" else sample.parent.parent
+    if media_type == "movie":
+        root = sample.parent
+    else:
+        # TV: step up only when the parent really is a season folder.
+        parent = sample.parent
+        is_season_dir = bool(re.match(
+            r"(?i)^(season\s*0?\d+|s\d{1,2}|specials|special|extras)$", parent.name
+        ))
+        root = parent.parent if is_season_dir else parent
     return root, sample
 
 
@@ -132,7 +140,8 @@ def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=
                 continue
             sp = season.get("poster_path")
             if wanted("season") and sp:
-                fetch(sp, root / f"season{int(num):02d}.poster.jpg")
+                # Match tinyMediaManager / Emby naming (dash, not dot).
+                fetch(sp, root / f"season{int(num):02d}-poster.jpg")
             if wanted("thumb"):
                 for ep in season.get("episodes") or []:
                     en = ep.get("episode_number")

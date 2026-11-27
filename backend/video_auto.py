@@ -16,7 +16,11 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
     """
     options = options or {}
     settings = get_settings()
-    low_threshold = float(options.get("min_score", 80))
+    low_threshold = float(
+        options.get("min_score")
+        or settings.get("video_match_threshold")
+        or 80
+    )
 
     where = "WHERE mt.media_type IN ('movie','tv') AND mt.scraped=0"
     params = []
@@ -41,6 +45,19 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
         }}
 
     provider = vp.active_provider(settings)
+    # P0: never let the offline mock provider write fabricated metadata,
+    # artwork or NFOs into a real media library.
+    if getattr(provider, "is_mock", False):
+        msg = "未配置 TMDB API Key，已阻止自动刮削写入示例数据（媒体库未被修改）"
+        if report:
+            report(total=total, done=0, message=msg)
+        return {
+            "done": 0, "message": msg,
+            "results": {
+                "scraped": 0, "low_score": 0, "failed": 0,
+                "total": total, "blocked": total, "provider": provider.name,
+            },
+        }
     scraped = low_score = failed = 0
     failed_items = []
     low_items = []
@@ -63,6 +80,22 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
                     report(done=done, message=f"{done}/{total} {media['title'][:16]} 无候选")
                 continue
             top = ranked[0]
+            # Fallback: when the local title is a translation, try the original
+            # title stored in the library before giving up on this item.
+            original = vs.clean_search_title(media.get("original_title") or "")
+            if top["score"] < low_threshold and original and original != local["clean_title"]:
+                try:
+                    alt = dict(local)
+                    alt["clean_title"] = original
+                    alt["query"] = original
+                    alt_ranked = vs.ranked_candidates(
+                        alt, provider.search(original, media.get("media_type"), limit=10)
+                    )
+                    if alt_ranked and alt_ranked[0]["score"] > top["score"]:
+                        top = alt_ranked[0]
+                        local["query"] = original
+                except Exception:
+                    pass
             if top["score"] < low_threshold:
                 low_score += 1
                 low_items.append({"id": media["id"], "title": media["title"], "score": top["score"]})

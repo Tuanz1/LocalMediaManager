@@ -61,7 +61,7 @@ class TMDBProvider(VideoProvider):
             append = "credits,images,release_dates"
             path = f"/movie/{external_id}"
         else:
-            append = "credits,images,content_ratings"
+            append = "credits,images,content_ratings,external_ids"
             path = f"/tv/{external_id}"
         raw = self._get_json(API + path, params=self._params({"append_to_response": append}))
         detail = self._to_detail(raw, media_type)
@@ -71,8 +71,8 @@ class TMDBProvider(VideoProvider):
             seasons = []
             for season in detail.get("seasons") or []:
                 number = season.get("season_number")
-                if number is None or number < 1:
-                    continue  # skip "Specials" season 0 for now
+                if number is None:
+                    continue
                 try:
                     sraw = self._get_json(
                         API + f"/tv/{external_id}/season/{number}",
@@ -97,20 +97,42 @@ class TMDBProvider(VideoProvider):
     def _to_detail(self, raw, media_type):
         detail = normalize_detail(raw, self.name, media_type)
         detail["poster_url"] = self._image_url(raw.get("poster_path"))
-        # Certification from release_dates / content_ratings.
+        # TV detail needs external_ids appended to expose IMDb / TVDB IDs.
+        ext = raw.get("external_ids") or {}
+        if ext.get("imdb_id"):
+            detail["imdb_id"] = ext["imdb_id"]
+        if ext.get("tvdb_id"):
+            detail["tvdb_id"] = str(ext["tvdb_id"])
+        if ext.get("wikidata_id"):
+            detail["wikidata_id"] = ext["wikidata_id"]
+        # Certification: honour the user's country priority instead of CN/US only.
+        countries = [
+            c.strip().upper()
+            for c in str(self.settings.get("certification_country") or "CN,US").split(",")
+            if c.strip()
+        ]
         if media_type == "movie":
-            for item in (raw.get("release_dates") or {}).get("results") or []:
-                if item.get("iso_3166_1") in ("CN", "US"):
+            blocks = (raw.get("release_dates") or {}).get("results") or []
+            for country in countries:
+                for item in blocks:
+                    if str(item.get("iso_3166_1") or "").upper() != country:
+                        continue
                     for rel in item.get("release_dates") or []:
                         if rel.get("certification"):
                             detail["certification"] = rel["certification"]
                             break
-                if detail["certification"]:
+                    if detail.get("certification"):
+                        break
+                if detail.get("certification"):
                     break
         else:
-            for item in (raw.get("content_ratings") or {}).get("results") or []:
-                if item.get("iso_3166_1") in ("CN", "US"):
-                    detail["certification"] = item.get("rating") or ""
+            blocks = (raw.get("content_ratings") or {}).get("results") or []
+            for country in countries:
+                for item in blocks:
+                    if str(item.get("iso_3166_1") or "").upper() == country and item.get("rating"):
+                        detail["certification"] = item["rating"]
+                        break
+                if detail.get("certification"):
                     break
         return detail
 

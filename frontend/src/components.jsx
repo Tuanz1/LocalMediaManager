@@ -1020,7 +1020,15 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
       <div className="settings-section">
         <strong>刮削与写入</strong>
         {checkField('generate_nfo', '刮削时生成 NFO（Emby 规范）')}
-        <span className="muted small">自动刮削对低于 80 分的候选会跳过，仅保留供人工确认；手动编辑过的字段自动锁定，不被覆盖。</span>
+        <label className="stacked"><span>匹配接受分数线（0-100）</span>
+          <input type="number" min="0" max="100" value={form.video_match_threshold || '80'}
+            onChange={(e) => setForm({ ...form, video_match_threshold: e.target.value })} />
+        </label>
+        <label className="stacked"><span>分级国家（逗号分隔，按顺序命中）</span>
+          <input value={form.certification_country || 'CN,US'}
+            onChange={(e) => setForm({ ...form, certification_country: e.target.value })} placeholder="CN,US" />
+        </label>
+        <span className="muted small">低于分数线的候选会跳过，仅保留供人工确认；手动编辑过的字段自动锁定，不被覆盖。无年份条目按可用维度折算分数。</span>
       </div>
     </>
   )
@@ -1327,6 +1335,9 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
   const [selected, setSelected] = useState(null)
   const [fieldSel, setFieldSel] = useState({})
   const [forceSel, setForceSel] = useState({})
+  const [imageSel, setImageSel] = useState({})
+  const [wantImages, setWantImages] = useState(true)
+  const [wantNfo, setWantNfo] = useState(true)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
 
@@ -1349,9 +1360,10 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
         media_id: media.id, provider: result.provider, external_id: cand.external_id,
       })
       setDiff(d)
-      const init = {}; const force = {}
+      const init = {}; const force = {}; const IMG = {}
       (d.fields || []).forEach((f) => { init[f.key] = !!f.selected; force[f.key] = false })
-      setFieldSel(init); setForceSel(force)
+      (d.images || []).forEach((i) => { IMG[i.key] = !!i.selected })
+      setFieldSel(init); setForceSel(force); setImageSel(IMG)
       setStep(3)
     } catch (e) { setMsg(e.message) }
     finally { setBusy(false) }
@@ -1360,13 +1372,18 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
   const doApply = async () => {
     setBusy(true); setMsg('')
     try {
-      const selectedFields = Object.keys(fieldSel).filter((k) => fieldSel[k])
+      // External IDs are not part of the visible diff list but must always be
+      // persisted, otherwise artwork/NFO and IMDb enrichment lack their IDs.
+      const selectedFields = [...Object.keys(fieldSel).filter((k) => fieldSel[k]),
+        'tmdb_id', 'imdb_id', 'tmdb_collection_id', 'collection_name']
       const forceFields = Object.keys(forceSel).filter((k) => forceSel[k] && fieldSel[k])
       const res = await api.videoScrapeApply({
         media_id: media.id, provider: result.provider,
         external_id: selected.external_id,
         incoming: diff.incoming || {}, detail: diff.detail || {},
         selected_fields: selectedFields, force_fields: forceFields,
+        images: Object.fromEntries((diff.images || []).map((i) => [i.key, { selected: !!imageSel[i.key] }])),
+        download_images: wantImages, generate_nfo: wantNfo,
         query: query || result.query, score: selected.score || 0,
       })
       setMsg(`写入成功：${res.fields_written.length} 个字段，${res.credits_written} 位演职员，${(res.nfo || []).length} 个 NFO`)
@@ -1443,6 +1460,28 @@ export function VideoScrapeModal({ media, onClose, onDone }) {
               </div>
             ))}
             {!diff.fields?.length && <p className="muted">没有字段差异。</p>}
+          </div>
+          {!!diff.images?.length && (
+            <div className="scrape-images">
+              <div className="diff-head">图片（勾选要下载）</div>
+              <div className="image-picker">
+                {diff.images.map((img) => (
+                  <label key={img.key} className="image-choice">
+                    <input type="checkbox" checked={!!imageSel[img.key]}
+                      onChange={(e) => setImageSel({ ...imageSel, [img.key]: e.target.checked })} />
+                    <img src={img.url} alt={img.label} loading="lazy"
+                      onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                    <span>{img.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="row" style={{ marginTop: 8 }}>
+            <label className="muted small"><input type="checkbox" checked={wantImages}
+              onChange={(e) => setWantImages(e.target.checked)} /> 下载勾选图片</label>
+            <label className="muted small"><input type="checkbox" checked={wantNfo}
+              onChange={(e) => setWantNfo(e.target.checked)} /> 生成 NFO</label>
           </div>
         </>
       )}

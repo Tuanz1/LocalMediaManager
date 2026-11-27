@@ -13,7 +13,7 @@ import video_providers as vp
 
 
 ARTICLES = re.compile(r"^(the|a|an)\s+", re.I)
-PUNCT = re.compile(r"[！？：；（）【】“”‘’，。、·\-—_\s]+")
+PUNCT = re.compile(r"[！？：；（）【】《》〈〉「」『』“”‘’，。、·\-—_\s]+")
 
 
 def normalize_video_title(value):
@@ -53,7 +53,8 @@ def clean_search_title(value):
     """
     value = re.sub(r"[._]+", " ", value or "")
     value = re.sub(r"[（(]\s*[)）]", " ", value)  # empty parentheses
-    for token in ("aac", "flac", "mp3", "ac3", "dts", "truehd", "atmos", "ddp",
+    value = re.sub(r"[《》〈〉「」『』]", " ", value)
+    for token in ("aac", "flac", "mp3", "ac3", "eac3", "dts", "dtshd", "truehd", "atmos", "ddp",
                   "2160p", "4k", "1080p", "720p", "480p", "hdr10", "hdr",
                   "x264", "x265", "h264", "h265", "hevc", "bluray", "bdrip",
                   "web-dl", "webdl", "webrip", "hdtv", "remux"):
@@ -145,6 +146,12 @@ def score_candidate(local, candidate):
         score += 5
         reasons.append("含系列信息")
 
+    # A missing year must not make a perfect title match impossible to pass.
+    # Rescale over the dimensions that were actually available (year = 20 pts).
+    if not (ly and cy):
+        ceiling = 70 if local.get("media_type") == "tv" else 65
+        score = score * 100.0 / ceiling
+        reasons.append("年份缺失，按可用项折算")
     return {"score": round(min(100.0, score), 1), "reasons": " · ".join(reasons)}
 
 
@@ -261,20 +268,46 @@ def media_detail_diff(media_id, provider_name, external_id):
             "selected": key not in locks and bool(new_s),
         })
 
+    image_base = "https://image.tmdb.org/t/p/"
     images = []
     poster = (detail or {}).get("poster_url") or ""
     if poster:
-        images.append({"type": "poster", "url": poster, "selected": True})
+        images.append({"key": "poster", "type": "poster", "label": "海报", "url": poster, "selected": True})
     imgs = (detail or {}).get("images") or {}
     backdrops = imgs.get("backdrops") or []
     if backdrops:
         path = backdrops[0].get("file_path") if isinstance(backdrops[0], dict) else backdrops[0]
         if path:
             images.append({
-                "type": "fanart",
-                "url": f"https://image.tmdb.org/t/p/w780{path}",
-                "selected": True,
+                "key": "fanart", "type": "fanart", "label": "背景图",
+                "url": f"{image_base}w780{path}", "selected": True,
             })
+    logos = imgs.get("logos") or []
+    if logos:
+        path = logos[0].get("file_path") if isinstance(logos[0], dict) else logos[0]
+        if path:
+            images.append({
+                "key": "banner", "type": "banner", "label": "横幅 / Logo",
+                "url": f"{image_base}w500{path}", "selected": False,
+            })
+    if media.get("media_type") == "tv":
+        for season in (detail or {}).get("seasons") or []:
+            if season.get("poster_path"):
+                images.append({
+                    "key": "season", "type": "season", "label": f"第 {season.get('season_number')} 季海报",
+                    "url": f"{image_base}w500{season['poster_path']}", "selected": True,
+                })
+                break
+        for season in (detail or {}).get("seasons") or []:
+            for ep in season.get("episodes") or []:
+                if ep.get("still_path"):
+                    images.append({
+                        "key": "thumb", "type": "thumb", "label": "分集剧照",
+                        "url": f"{image_base}w500{ep['still_path']}", "selected": True,
+                    })
+                    break
+            if any(i["key"] == "thumb" for i in images):
+                break
 
     return {
         "media_id": media_id,

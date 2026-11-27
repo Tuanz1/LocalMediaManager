@@ -1,11 +1,12 @@
 """Emby-compatible NFO generation (design §8.2)."""
 import os
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from config import DATA_DIR
-from db import now
+from db import connect, now
 from video_artwork import _media_root
 
 NFO_BACKUP_DIR = DATA_DIR / "backups" / "nfo"
@@ -114,6 +115,48 @@ def build_tvshow_nfo(meta, detail=None):
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
 
 
+def _season_dir(root, num):
+    """Locate the real season folder instead of assuming 'Season 01'."""
+    num = int(num)
+    names = [f"Season {num}", f"Season {num:02d}", f"S{num:02d}",
+             f"Season{num}", f"第{num}季", f"第{num:02d}季"]
+    if num == 0:
+        names += ["Specials", "Special", "Extras"]
+    for name in names:
+        candidate = root / name
+        if candidate.is_dir():
+            return candidate
+    for candidate in root.iterdir():
+        if candidate.is_dir() and re.search(rf"(?<!\d)0?{num}(?!\d)", candidate.name):
+            return candidate
+    return None
+
+
+def build_episode_nfo(ep):
+    """Build an Emby-compatible episodedetails document."""
+    root = ET.Element("episodedetails")
+    _set(root, "title", ep.get("name") or ep.get("title"))
+    _set(root, "showtitle", ep.get("showtitle"))
+    _set(root, "season", ep.get("season_number"))
+    _set(root, "episode", ep.get("episode_number"))
+    _set(root, "plot", ep.get("overview") or ep.get("plot"))
+    _set(root, "aired", ep.get("air_date"))
+    _set(root, "runtime", ep.get("runtime"))
+    _set(root, "mpaa", ep.get("certification"))
+    if ep.get("vote_average"):
+        ET.SubElement(root, "rating").text = str(ep["vote_average"])
+    for ident, typ in (("imdb_id", "imdb"), ("id", "tmdb")):
+        if ep.get(ident):
+            ET.SubElement(root, "uniqueid", type=typ).text = str(ep[ident])
+    for person in (ep.get("credits") or {}).get("cast") or []:
+        actor = ET.SubElement(root, "actor")
+        ET.SubElement(actor, "name").text = person.get("name", "")
+        if person.get("character"):
+            ET.SubElement(actor, "role").text = person["character"]
+    ET.indent(root, space="  ")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
+
+
 def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrite=False):
     """Write NFO(s) for a title. Returns list of written paths.
 
@@ -137,15 +180,36 @@ def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrit
         write(root / "movie.nfo", build_movie_nfo(meta, detail))
     else:
         write(root / "tvshow.nfo", build_tvshow_nfo(meta, detail))
+        # Map season/episode numbers to the real on-disk filenames so episode
+        # NFOs sit next to their videos and use the same base name.
+        with connect() as conn:
+            ep_paths = {
+                (r["season_number"], r["episode_number"]): r["path"]
+                for r in conn.execute(
+                    "SELECT season_number,episode_number,path FROM tv_episodes WHERE title_id=?",
+                    (media_id,),
+                )
+                if r["path"]
+            }
         for season in (detail or {}).get("seasons") or []:
             num = season.get("season_number")
             if num is None:
                 continue
-            season_dir = root / f"Season {int(num):02d}"
-            target_dir = season_dir if season_dir.is_dir() else root
-            sroot = ET.Element("season")
-            _set(sroot, "seasonnumber", num)
-            _set(sroot, "plot", season.get("overview"))
-            ET.indent(sroot, space="  ")
-            write(target_dir / "season.nfo", '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(sroot, encoding="unicode"))
+            season_dir = _season_dir(root, num)
+            if season_dir:
+                sroot = ET.Element("season")
+                _set(sroot, "seasonnumber", num)
+                _set(sroot, "title", season.get("name"))
+                _set(sroot, "plot", season.get("overview"))
+                ET.indent(sroot, space="  ")
+                write(
+                    season_dir / "season.nfo",
+                    '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(sroot, encoding="unicode"),
+                )
+            for ep in season.get("episodes") or []:
+                en = ep.get("episode_number")
+                video_path = ep_paths.get((num, en))
+                if not video_path:
+                    continue
+                write(Path(video_path).with_suffix(".nfo"), build_episode_nfo(ep))
     return written

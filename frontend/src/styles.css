@@ -689,3 +689,10 @@ input[type=range] { accent-color: var(--blue); }
   }
   header, .sidebar, .detail, .song-panel { box-shadow: 0 2px 10px rgba(48, 56, 110, .1); }
 }
+
+/* 影视刮削：图片选择 */
+.image-picker { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+.image-choice { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 96px; padding: 6px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.image-choice img { width: 80px; height: 80px; object-fit: cover; border-radius: 6px; background: var(--field-bg); }
+.image-choice span { font-size: 11px; color: var(--muted); text-align: center; }
+.media-thumb { width: 34px; height: 34px; object-fit: cover; border-radius: 5px; float: left; margin-right: 8px; background: var(--field-bg); }

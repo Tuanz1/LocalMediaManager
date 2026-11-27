@@ -44,6 +44,10 @@ DEFAULT_SETTINGS = {
     "tmdb_language": "zh-CN",
     "tmdb_region": "CN",
     "video_provider_order": "tmdb,imdb",
+    # 自动刮削接受候选的最低分（0-100）。无年份条目会按可用维度重新标定。
+    "video_match_threshold": "80",
+    # 分级取哪个/哪些地区，逗号分隔，按顺序命中即用。
+    "certification_country": "CN,US",
     # OMDb 可选：配置后按 imdb_id 补评分/简介，未配置只落库 imdb_id。
     "omdb_api_key": "",
     # 图片与 NFO 写入策略

@@ -1,5 +1,6 @@
 """Write scraped / edited metadata to video titles (M2-3 + M2-5 write path)."""
 import json
+from pathlib import Path
 
 from db import connect, now, row_to_dict, log_operation
 from video_providers import get_provider, enrich_imdb, cache_get, cache_set
@@ -109,7 +110,7 @@ def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
                 (
                     ep.get("name") or "", ep.get("overview") or "", ep.get("air_date") or "",
                     int(ep.get("runtime") or 0), ep.get("imdb_id") or "",
-                    str(ep.get("id") or ""), "", now(), erow["id"],
+                    str(ep.get("id") or ""), ep.get("still_path") or "", now(), erow["id"],
                 ),
             )
             updated_episodes += 1
@@ -130,6 +131,15 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
     options = options or {}
     from db import get_settings
     settings = get_settings()
+    # P0: mock provider returns fabricated sample metadata. Never let it touch
+    # a real media library (DB fields, artwork or NFOs) without an explicit key.
+    provider_name = options.get("provider") or ""
+    provider_obj = get_provider(provider_name, settings) if provider_name else None
+    if provider_obj and getattr(provider_obj, "is_mock", False):
+        raise RuntimeError(
+            "未配置真实刮削源（TMDB API Key 为空），已阻止写入示例数据。"
+            "请先在设置中填入 TMDB API Key 后再刮削；媒体库未被修改。"
+        )
     with connect() as conn:
         row = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
         if not row:
@@ -207,6 +217,22 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
         art_result = video_artwork.save_artwork(
             media_id, media_type, detail, options.get("images"), overwrite, provider
         )
+        cover_updates = {}
+        for written in art_result.get("written") or []:
+            name = Path(written).name
+            if name == "poster.jpg":
+                cover_updates["poster_path"] = written
+            elif name == "fanart.jpg":
+                cover_updates["fanart_path"] = written
+            elif name == "banner.jpg":
+                cover_updates["banner_path"] = written
+        if cover_updates:
+            with connect() as conn:
+                cols = ", ".join(f"{k}=?" for k in cover_updates)
+                conn.execute(
+                    f"UPDATE media_titles SET {cols} WHERE id=?",
+                    tuple(cover_updates.values()) + (media_id,),
+                )
     if want_nfo:
         meta = dict(media)
         meta.update(write_fields)
@@ -262,7 +288,8 @@ def _write_credits(media_id, detail):
         conn.executemany(
             "INSERT INTO media_credits(owner_type,owner_id,person_name,role_type,character_name,order_index,profile_path) "
             "VALUES('title',?,?,?,?,?,?)",
-            [(media_id, role, name, character, idx, profile) for role, name, character, idx, profile in rows],
+            # Column order is person_name, role_type, character_name, ...
+            [(media_id, name, role, character, idx, profile) for role, name, character, idx, profile in rows],
         )
     return len(rows)
 
