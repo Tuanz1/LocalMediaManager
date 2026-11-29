@@ -11,7 +11,7 @@
     "dev": "electron .",
     "build:web": "cd frontend && npm run build",
     "build:sidecar": "bash scripts/build-sidecar.sh",
-    "dist:mac": "npm run build:web && npm run build:sidecar && electron-builder --mac --arm64",
+    "dist:mac": "bash scripts/dist-mac.sh",
     "dist:mac:fast": "electron-builder --mac --arm64"
   },
   "devDependencies": {
@@ -41,7 +41,10 @@
     ],
     "mac": {
       "category": "public.app-category.entertainment",
-      "target": ["dmg", "zip"],
+      "target": [
+        "dmg",
+        "zip"
+      ],
       "icon": "electron/build/icon.icns",
       "darkModeSupport": true,
       "hardenedRuntime": false,

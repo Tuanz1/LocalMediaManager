@@ -1344,6 +1344,33 @@ input[type=range] { accent-color: var(--blue); }
 .media-badge.hdr { color: #f2c879; border-color: rgba(242, 200, 121, .35); }
 .media-badge.audio { color: #7ee0c0; border-color: rgba(126, 224, 192, .35); }
 .media-badge.source { color: #ff9a9a; border-color: rgba(255, 154, 154, .35); }
+/* 音乐条目状态徽标：与影视状态色语义一致 */
+.media-badge.ok { color: #7ee0a8; border-color: rgba(126, 224, 168, .38); background: rgba(126, 224, 168, .10); }
+.media-badge.bad { color: #ff9a9a; border-color: rgba(255, 154, 154, .38); background: rgba(255, 154, 154, .10); }
+.media-badge.warn { color: #f2c879; border-color: rgba(242, 200, 121, .38); background: rgba(242, 200, 121, .10); }
+
+/* 音乐列表行内专辑封面缩略图（无图时统一占位） */
+.track-thumb { width: 36px; height: 36px; border-radius: 5px; float: none; margin: 0; }
+.track-thumb-empty {
+  display: inline-block;
+  background: var(--field-bg); border: 1px dashed var(--line);
+}
+
+/* 音乐列表：固定列宽 + 标题格内部网格，长歌名不再把徽标挤没或把表格撑宽 */
+table.music-list { table-layout: fixed; }
+.music-list .col-check { width: 42px; }
+.music-list .col-song { width: 36%; }
+.music-list .col-artist { width: 18%; }
+.music-list .col-album { width: 22%; }
+.music-list .col-year { width: 7%; }
+.music-list .col-fmt { width: 8%; }
+.music-list .col-dur { width: 7%; }
+.music-list th, .music-list td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track-cell-inner { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; align-items: center; }
+.track-cell-body { min-width: 0; }
+.track-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.track-cell-body .media-badges { display: flex; flex-wrap: wrap; gap: 3px; margin: 3px 0 1px; }
+.track-cell-body small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ============================================================
    macOS / Apple 流体交互打磨（beUI + apple-design）
@@ -1409,4 +1436,40 @@ tbody tr[class*="row-status-"] { transition: background var(--dur-hover) var(--e
     transition-duration: .01ms !important; scroll-behavior: auto !important;
   }
   .modal, .toast, .modal-backdrop { animation: none !important; }
+}
+/* ============================================================
+   设置 · 技术字段覆盖率（ffprobe 实测进度）
+   ============================================================ */
+.tech-probe {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 10px 12px; margin-bottom: 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--field-bg);
+}
+.tech-probe.ok { border-color: rgba(126, 224, 168, .40); }
+.tech-probe.bad { border-color: rgba(255, 154, 154, .45); }
+.tech-probe-path { display: block; margin-top: 2px; word-break: break-all; }
+
+.tech-total { margin-bottom: 14px; }
+.tech-total-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+
+.tech-bar {
+  height: 6px; border-radius: 999px; overflow: hidden;
+  background: var(--field-bg); border: 1px solid var(--line);
+}
+.tech-bar i {
+  display: block; height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--blue), #7ee0a8);
+  transition: width var(--dur-panel) var(--ease);
+}
+
+.tech-fields { display: flex; flex-direction: column; gap: 8px; }
+.tech-field { display: grid; grid-template-columns: 72px minmax(0, 1fr) 118px; align-items: center; gap: 10px; }
+.tech-field-label { font-size: 12px; color: var(--muted); }
+.tech-field-num { font-size: 11px; color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
+
+.tech-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
+
+@media (max-width: 760px) {
+  .tech-field { grid-template-columns: 64px minmax(0, 1fr); }
+  .tech-field-num { grid-column: 2; text-align: left; }
 }

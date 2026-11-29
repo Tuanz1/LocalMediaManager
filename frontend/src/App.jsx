@@ -175,6 +175,37 @@ const mediaBadges = (m = {}) => {
   return out.slice(0, 8)
 }
 
+// ---- 音乐条目状态：与影视保持同一套语义 ----
+// 绿 = 已刮削且核心字段齐全、有封面；黄 = 已刮削但有短板（缺核心字段 / 无封面）；红 = 未刮削
+// 注：genre / track 在现有库里大面积为空（流派缺 534/551、音轨缺 327/551），属于源标签缺失而非刮削失败，
+//     不计入状态判定，否则整张表恒为黄色、状态色失去意义；只在详情里作为提示展示。
+const TRACK_CORE_FIELDS = [
+  ['title', '标题'], ['artist', '艺术家'], ['album', '专辑'], ['year', '年份'],
+]
+const trackMissingFields = (t = {}) =>
+  TRACK_CORE_FIELDS.filter(([key]) => !String(t[key] || '').trim()).map(([, label]) => label)
+const trackStatus = (t = {}) => {
+  if (!Number(t.scraped)) return 'red'
+  if (trackMissingFields(t).length || !Number(t.has_cover)) return 'yellow'
+  return 'green'
+}
+const trackStatusText = (t = {}) => ({
+  green: '已刮削，元数据与封面齐全',
+  yellow: '已刮削，但存在缺失字段或没有封面',
+  red: '未刮削',
+}[trackStatus(t)])
+// 列表徽标：格式 / 无损 / 封面 —— 与影视 media-badge 同一套样式
+const trackBadges = (t = {}) => {
+  const out = []
+  const fmt = String(t.format || '').toUpperCase()
+  const rate = Number(t.sample_rate || 0)
+  if (fmt) out.push([fmt, 'codec'])
+  if (rate >= 88200) out.push([`${(rate / 1000).toFixed(1).replace(/\.0$/, '')}kHz`, 'res'])
+  if (Number(t.channels) >= 2) out.push(['立体声', 'audio'])
+  if (!Number(t.has_cover)) out.push(['无封面', 'warn'])
+  return out.slice(0, 4)
+}
+
 // 第 0 季是 Emby 的 Specials（花絮/特别篇）
 const seasonLabel = (n) => (Number(n) === 0 ? '特别篇' : `第 ${n} 季`)
 // 兜底展示：文件名去掉扩展名、发布组前缀和纯技术性括号块（分辨率/编码/音轨）
@@ -922,16 +953,16 @@ function App() {
           </div>
           <div className="song-panel">
             <div className="table-wrap">
-              <table className={isMusic ? '' : (mediaTab === 'movie' ? 'video-list movie-list' : 'video-list tv-list')}>
+              <table className={isMusic ? 'music-list' : (mediaTab === 'movie' ? 'video-list movie-list' : 'video-list tv-list')}>
                 {isMusic ? (
                   <thead><tr>
-                    <th><input type="checkbox" checked={!!result.items.length && selectedIds.length === result.items.length} onChange={toggleAll} /></th>
-                    <th className="sortable" onClick={() => toggleSort('title')}>标题{sortMark('title')}</th>
-                    <th className="sortable" onClick={() => toggleSort('artist')}>艺术家{sortMark('artist')}</th>
-                    <th className="sortable" onClick={() => toggleSort('album')}>专辑{sortMark('album')}</th>
-                    <th className="sortable" onClick={() => toggleSort('year')}>年份{sortMark('year')}</th>
-                    <th className="sortable" onClick={() => toggleSort('format')}>格式{sortMark('format')}</th>
-                    <th className="sortable" onClick={() => toggleSort('duration')}>时长{sortMark('duration')}</th>
+                    <th className="col-check"><input type="checkbox" checked={!!result.items.length && selectedIds.length === result.items.length} onChange={toggleAll} /></th>
+                    <th className="sortable col-song" onClick={() => toggleSort('title')}>标题{sortMark('title')}</th>
+                    <th className="sortable col-artist" onClick={() => toggleSort('artist')}>艺术家{sortMark('artist')}</th>
+                    <th className="sortable col-album" onClick={() => toggleSort('album')}>专辑{sortMark('album')}</th>
+                    <th className="sortable col-year" onClick={() => toggleSort('year')}>年份{sortMark('year')}</th>
+                    <th className="sortable col-fmt" onClick={() => toggleSort('format')}>格式{sortMark('format')}</th>
+                    <th className="sortable col-dur" onClick={() => toggleSort('duration')}>时长{sortMark('duration')}</th>
                   </tr></thead>
                 ) : mediaTab === 'movie' ? (
                   <thead><tr>
@@ -955,9 +986,26 @@ function App() {
                   {result.items.map((t) => {
                     if (isMusic) {
                       return (
-                        <tr key={t.id} className={detail?.id === t.id ? 'active' : ''} onClick={(e) => handleRowSelect(e, t.id, () => openTrack(t.id))} onDoubleClick={() => playQueue(result.items, result.items.findIndex((x) => x.id === t.id))} title="双击播放（Shift + 点击可连续多选）">
+                        <tr key={t.id} className={`row-status-${trackStatus(t)}${detail?.id === t.id ? ' active' : ''}`} onClick={(e) => handleRowSelect(e, t.id, () => openTrack(t.id))} onDoubleClick={() => playQueue(result.items, result.items.findIndex((x) => x.id === t.id))} title={`${trackStatusText(t)} · 双击播放（Shift + 点击可连续多选）`}>
                           <td onClick={(e) => e.stopPropagation()}><input type="checkbox" checked={selectedIds.includes(t.id)} onChange={() => toggle(t.id)} /></td>
-                          <td className="title-cell">{t.title}{!!t.scraped && <span className="scraped-badge" title="元数据已刮削完整，整理全库会跳过">已刮削</span>}<small>{t.rel_path}</small></td>
+                          <td className="title-cell track-cell">
+                            <div className="track-cell-inner">
+                              {Number(t.has_cover) ? (
+                                <img className="media-thumb track-thumb" src={assetUrl(`/api/tracks/${t.id}/cover`)} alt="" loading="lazy"
+                                  onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                              ) : <span className="media-thumb track-thumb track-thumb-empty" aria-hidden="true" title="无封面" />}
+                              <div className="track-cell-body">
+                                <span className="track-title" title={t.title || t.rel_path}>{t.title || t.rel_path?.split('/').pop()}</span>
+                                <span className="media-badges">
+                                  {!!Number(t.scraped)
+                                    ? <em className="media-badge ok" title="元数据已刮削，整理全库会跳过">已刮削</em>
+                                    : <em className="media-badge bad" title="尚未刮削元数据">未刮削</em>}
+                                  {trackBadges(t).map(([label, kind], i) => <em key={i} className={`media-badge ${kind}`} title={label}>{label}</em>)}
+                                </span>
+                                <small>{t.rel_path}</small>
+                              </div>
+                            </div>
+                          </td>
                           <td>{t.artist}</td><td>{t.album}</td><td>{t.year}</td><td>{t.format}</td><td>{duration(t.duration)}</td>
                         </tr>
                       )
@@ -1117,6 +1165,24 @@ function App() {
                   {detail.cover_path ? <img src={`/api/tracks/${detail.id}/cover`} alt="封面" /> : <div className="no-cover">无封面</div>}
                 </div>
                 <div><h2>{detail.title}</h2><p className="muted">{detail.artist} · {detail.album}</p></div>
+              </div>
+              <div className="detail-status-row">
+                <span className={`status-chip ${detail.scraped ? 'ok' : 'warn'}`} title="元数据是否已刮削">
+                  {detail.scraped ? '已刮削' : '未刮削'}
+                </span>
+                <span className={`status-chip ${Number(detail.has_cover) ? 'ok' : 'warn'}`} title="内嵌封面或同目录专辑图">
+                  {Number(detail.has_cover) ? '有封面' : '无封面'}
+                </span>
+                <span className={`status-chip ${trackMissingFields(detail).length ? 'warn' : 'ok'}`}
+                  title={trackMissingFields(detail).length ? `缺少：${trackMissingFields(detail).join('、')}` : '核心字段齐全'}>
+                  {trackMissingFields(detail).length ? `缺 ${trackMissingFields(detail).join('、')}` : '字段齐全'}
+                </span>
+                {!!detail.format && <span className="status-chip" title="音频格式">{String(detail.format).toUpperCase()}</span>}
+                {(!detail.genre || !detail.track) && (
+                  <span className="status-chip" title="源文件标签本身缺少该字段，属于音乐源标签问题，不影响刮削状态">
+                    源标签缺 {[!detail.genre && '流派', !detail.track && '音轨'].filter(Boolean).join('、')}
+                  </span>
+                )}
               </div>
               <div className="detail-scroll">
                 <div className="section-head">元数据</div>

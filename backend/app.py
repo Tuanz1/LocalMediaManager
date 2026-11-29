@@ -1187,6 +1187,24 @@ def video_auto_scrape(body: VideoAutoIn = VideoAutoIn()):
     return {"task_id": task_id}
 
 
+@app.get("/api/video/technical/coverage")
+def video_technical_coverage():
+    """技术字段覆盖率：ffprobe 可用性 + 8 个技术列填充情况 + 完整文件数。"""
+    import video_technical
+    return video_technical.coverage()
+
+
+@app.post("/api/video/technical/backfill")
+def video_technical_backfill(limit: int = 0):
+    """用 ffprobe 重扫库内文件，只回填技术字段（不动标题与刮削状态）。"""
+    import video_technical
+    task_id = manager.run(
+        "technical_backfill",
+        lambda report, cancelled: video_technical.backfill(report, cancelled, limit),
+    )
+    return {"task_id": task_id}
+
+
 @app.get("/api/image-proxy")
 def image_proxy(url: str = ""):
     """TMDB 图片走后端中转（可带刮削代理）。

@@ -540,11 +540,22 @@ def probe_video(path):
         fmt = data.get("format") or {}
         width = int(video.get("width") or 0)
         height = int(video.get("height") or 0)
+        # 分辨率按「宽度」归类：宽银幕电影常见 1920×800 / 1920×1036，
+        # 直接按高度会得出 800p / 1036p 这类无意义值，Emby 也认不出来。
         resolution = ""
-        if height:
-            resolution = f"{height}p"
-            if width >= 3800 or height >= 2160:
+        if width or height:
+            if width >= 3800 or height >= 2100:
                 resolution = "2160p"
+            elif width >= 2500:
+                resolution = "1440p"
+            elif width >= 1900 or height >= 1060:
+                resolution = "1080p"
+            elif width >= 1260 or height >= 700:
+                resolution = "720p"
+            elif height:
+                resolution = f"{height}p"
+            else:
+                resolution = f"{width}p"
         first_audio = audios[0] if audios else {}
         # 位深：优先取 ffprobe 的原始位深，其次从像素格式（yuv420p10le 等）推断。
         bit_depth = 0
@@ -556,13 +567,30 @@ def probe_video(path):
             if bit_depth:
                 break
         if not bit_depth:
-            match = re.search(r"p(\d{1,2})(?:le|be)?$", str(video.get("pix_fmt") or ""))
+            # pix_fmt 形如 yuv420p10le（位深写在 p 后）、yuv420p（8bit，无后缀）
+            pix = str(video.get("pix_fmt") or "")
+            match = re.search(r"p(\d{1,2})(?:le|be)?$", pix)
             if match and int(match.group(1)) in (8, 9, 10, 12, 14, 16):
                 bit_depth = int(match.group(1))
+            elif pix.endswith("p"):
+                bit_depth = 8
+        # HDR：优先看杜比视界 side_data，再看传递函数（PQ=HDR10/HDR10+，HLG=HLG）
+        hdr = ""
+        side_raw = json.dumps(video.get("side_data_list") or [], ensure_ascii=False).lower()
+        transfer = str(video.get("color_transfer") or "").lower()
+        if "dovi" in side_raw or "dolby vision" in side_raw:
+            hdr = "Dolby Vision"
+        elif transfer == "smpte2084" or transfer == "smpte-st-2084":
+            hdr = "HDR10+"
+            if "smpte 2094" not in side_raw and "smpte2094" not in side_raw:
+                hdr = "HDR10"
+        elif transfer in ("arib-std-b67", "arib_std_b67"):
+            hdr = "HLG"
         return {
             "format": (fmt.get("format_name") or "").split(",")[0],
             "resolution": resolution,
             "codec": (video.get("codec_name") or "").upper(),
+            "hdr": hdr,
             "frame_rate": _rate(video.get("r_frame_rate") or video.get("avg_frame_rate")),
             "audio_codec": (first_audio.get("codec_name") or "").upper(),
             "audio_channels": str(first_audio.get("channels") or ""),
@@ -605,7 +633,7 @@ def _technical(parsed, probe, path, stat):
         "size": stat.st_size,
         "mtime": stat.st_mtime,
     }
-    for key in ("format", "resolution", "codec", "audio_codec", "audio_channels",
+    for key in ("format", "resolution", "codec", "hdr", "audio_codec", "audio_channels",
                 "frame_rate", "bitrate", "duration"):
         if probe.get(key):
             values[key] = probe[key]

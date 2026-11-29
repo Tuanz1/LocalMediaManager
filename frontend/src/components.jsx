@@ -919,6 +919,7 @@ const SETTINGS_TREE = [
   { id: 'general', label: '常规', children: [
     { id: 'ui', label: '界面设置' },
     { id: 'stats', label: '统计' },
+    { id: 'technical', label: '技术字段' },
     { id: 'operations', label: '操作记录' },
     { id: 'taskhistory', label: '任务记录' },
   ] },
@@ -944,7 +945,7 @@ const SETTINGS_TREE = [
 ]
 
 const SETTINGS_TITLES = {
-  ui: '界面设置', stats: '统计', operations: '操作记录', taskhistory: '任务记录',
+  ui: '界面设置', stats: '统计', technical: '技术字段', operations: '操作记录', taskhistory: '任务记录',
   'music-dirs': '音乐 · 媒体库目录',
   'music-scraper': '音乐 · 刮削器', 'music-images': '音乐 · 图片与歌词',
   'music-organize': '音乐 · 整理与命名', emby: 'Emby 同步',
@@ -1102,12 +1103,15 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
   const [stats, setStats] = useState(null)
   const [ops, setOps] = useState([])
   const [recentTasks, setRecentTasks] = useState([])
+  const [tech, setTech] = useState(null)
+  const [techBusy, setTechBusy] = useState(false)
   const [dataError, setDataError] = useState('')
 
   useEffect(() => {
     if (active === 'stats') api.stats().then(setStats).catch((e) => setDataError(e.message))
     if (active === 'operations') api.operations().then(setOps).catch((e) => setDataError(e.message))
     if (active === 'taskhistory') api.recentTasks().then(setRecentTasks).catch((e) => setDataError(e.message))
+    if (active === 'technical') api.technicalCoverage().then(setTech).catch((e) => setDataError(e.message))
   }, [active])
 
   const save = async () => {
@@ -1131,6 +1135,13 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
       setOps(await api.operations())
       onChanged?.()
     } catch (e) { setDataError(e.message) }
+  }
+  const runTechnicalBackfill = async () => {
+    try {
+      setTechBusy(true); setDataError('')
+      const res = await api.technicalBackfill()
+      onTask?.(res.task_id, { kind: 'technical_backfill' }, '补齐技术字段')
+    } catch (e) { setDataError(e.message) } finally { setTechBusy(false) }
   }
   const toggleGroup = (id) => {
     setOpenGroups((prev) => prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id])
@@ -1287,6 +1298,57 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
                 <span>{f.format || '未知'}</span><div className="bar"><div style={{ width: `${(f.count / stats.tracks) * 100}%` }} /></div><span>{f.count}</span>
               </div>
             ))}
+          </>
+        )
+      case 'technical':
+        return (
+          <>
+            <span className="muted small">
+              技术字段来自 ffprobe 实测。没有 ffprobe 时只能按文件名推断，HDR / 帧率 / 码率 / 音频编码会大面积为空。
+            </span>
+            {!tech ? <p className="muted">读取中…</p> : (
+              <>
+                <div className={`tech-probe ${tech.ffprobe.available ? 'ok' : 'bad'}`}>
+                  <div>
+                    <strong>{tech.ffprobe.available ? 'ffprobe 已就绪' : 'ffprobe 未安装'}</strong>
+                    <span className="muted small tech-probe-path">
+                      {tech.ffprobe.path || '未找到可执行文件'}{tech.ffprobe.version ? ` · ${tech.ffprobe.version}` : ''}
+                    </span>
+                  </div>
+                  {!tech.ffprobe.available && (
+                    <span className="muted small">装 ffmpeg，或把 ffprobe 放到 ~/.emby-media-manager/bin/ffprobe 后点刷新。</span>
+                  )}
+                </div>
+
+                <div className="tech-total">
+                  <div className="tech-total-head">
+                    <strong>字段完整度</strong>
+                    <span className="muted small">{tech.complete_files}/{tech.total_files} 个文件 7 项齐全（不含 HDR）· {tech.complete_percent}%</span>
+                  </div>
+                  <div className="tech-bar"><i style={{ width: `${tech.complete_percent}%` }} /></div>
+                </div>
+
+                <div className="tech-fields">
+                  {tech.fields.map((f) => (
+                    <div className="tech-field" key={f.key}>
+                      <span className="tech-field-label">{f.label}</span>
+                      <div className="tech-bar"><i style={{ width: `${f.percent}%` }} /></div>
+                      <span className="tech-field-num">{f.filled}/{tech.total_files} · {f.percent}%</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="tech-actions">
+                  <button className="btn" disabled={techBusy || !tech.ffprobe.available} onClick={runTechnicalBackfill}>
+                    {techBusy ? '已提交…' : '补齐技术字段'}
+                  </button>
+                  <button className="btn subtle" onClick={() => api.technicalCoverage().then(setTech).catch((e) => setDataError(e.message))}>
+                    刷新覆盖率
+                  </button>
+                  <span className="muted small">只更新技术列，不改标题、不动刮削状态；网盘源默认跳过。</span>
+                </div>
+              </>
+            )}
           </>
         )
       case 'operations':

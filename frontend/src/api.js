@@ -65,6 +65,8 @@ export const api = {
   findEmptyDirs: (body) => request('/api/organize/empty-dirs', { method: 'POST', body }),
   cleanEmptyDirs: (body) => request('/api/organize/clean-empty', { method: 'POST', body }),
   operations: () => request('/api/operations'),
+  technicalCoverage: () => request('/api/video/technical/coverage'),
+  technicalBackfill: (limit = 0) => request(`/api/video/technical/backfill?limit=${limit}`, { method: 'POST' }),
   rollback: (id) => request(`/api/operations/${id}/rollback`, { method: 'POST' }),
   playlists: () => request('/api/playlists'),
   createPlaylist: (body) => request('/api/playlists', { method: 'POST', body }),
