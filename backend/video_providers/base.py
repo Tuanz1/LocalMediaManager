@@ -45,8 +45,10 @@ class VideoProvider:
     def _client(self, headers=None):
         # Optional per-app proxy: httpx does not read macOS system proxy
         # settings, so scraping needs an explicit address when TMDB is blocked.
+        # trust_env=False 很关键：系统里残留的全局代理会让图片 CDN 直接
+        # Connection refused，而 TMDB API 与 image.tmdb.org 可能走不同线路。
         proxy = (self.settings.get("video_proxy") or "").strip()
-        kwargs = {}
+        kwargs = {"trust_env": False}
         if proxy:
             if "://" not in proxy:
                 proxy = "http://" + proxy

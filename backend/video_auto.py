@@ -1,5 +1,6 @@
 """Auto-scrape every unscraped video title (design §7.2, §3.4)."""
 from db import connect, get_settings, row_to_dict
+import video_naming
 import video_providers as vp
 import video_scrape as vs
 import video_write
@@ -21,12 +22,26 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
         or settings.get("video_match_threshold")
         or 80
     )
+    # organize='1'：整理全库时强制整理（不再受设置里「刮削完成后自动整理」开关限制）；
+    # organize_existing='1'：已刮削条目也纳入本次任务——不重刮，只按 Emby 规则
+    # 改名归位（check 为空计划的条目秒过）。这是「整理全库」按钮的默认行为。
+    force_organize = str(options.get("organize") or "") == "1"
+    organize_existing = str(options.get("organize_existing") or "") == "1"
 
-    where = "WHERE mt.media_type IN ('movie','tv') AND mt.scraped=0"
-    params = []
-    if media_type in ("movie", "tv"):
-        where += " AND mt.media_type=?"
-        params.append(media_type)
+    # 显式传入 ids 时只处理选中条目；批量重刮不受 scraped=1 限制。
+    ids = [int(i) for i in (options.get("ids") or [])]
+    if ids:
+        placeholders = ",".join("?" for _ in ids)
+        where = f"WHERE mt.media_type IN ('movie','tv') AND mt.id IN ({placeholders})"
+        params = list(ids)
+    else:
+        where = "WHERE mt.media_type IN ('movie','tv')"
+        if not organize_existing:
+            where += " AND mt.scraped=0"
+        params = []
+        if media_type in ("movie", "tv"):
+            where += " AND mt.media_type=?"
+            params.append(media_type)
     with connect() as conn:
         rows = [row_to_dict(r) for r in conn.execute(
             f"SELECT mt.*, "
@@ -38,9 +53,10 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
 
     total = len(rows)
     if report:
-        report(total=total, message=f"待刮削 {total} 条")
+        report(total=total, message=f"待处理 {total} 条")
     if total == 0:
-        return {"done": 0, "message": "没有未刮削的影视条目", "results": {
+        msg = "选中的条目已被移除" if ids else "没有需要处理的影视条目"
+        return {"done": 0, "message": msg, "results": {
             "scraped": 0, "low_score": 0, "failed": 0, "total": 0,
         }}
 
@@ -62,10 +78,41 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
     failed_items = []
     low_items = []
     done = 0
+    # 设置里开启「刮削完成后自动整理」或本次任务强制整理时，按 Emby 规则改名归位。
+    auto_organize = force_organize or video_naming.auto_organize_enabled(settings)
+    organized = 0
+    organize_only = 0
+    organize_deferred = 0
+    organize_failed = []
+
+    def _organize_one(media):
+        """对单条执行 auto_organize，返回展示用备注。异常只记数不中断。"""
+        nonlocal organized, organize_only, organize_deferred
+        note = ""
+        org = video_naming.auto_organize(media["id"], settings)
+        if org.get("applied"):
+            organized += org["applied"]
+            organize_only += 1
+            note = f" 整理{org['applied']}项"
+        if org.get("deferred_deletes"):
+            organize_deferred += org["deferred_deletes"]
+        if org.get("errors"):
+            organize_failed.append({
+                "id": media["id"], "title": media["title"],
+                "reason": str(org["errors"][0])[:80],
+            })
+        return note
 
     for media in rows:
         if cancelled and cancelled():
             break
+        # 已刮削条目：不重刮，只按 Emby 规则整理归位（整理全库的存量部分）
+        if media.get("scraped") == 1 and not ids:
+            done += 1
+            note = _organize_one(media) if auto_organize else ""
+            if report:
+                report(done=done, message=f"{done}/{total} {media['title'][:16]} 已刮削{note or ' · 就位'}")
+            continue
         done += 1
         try:
             local = vs.build_query(media)
@@ -119,8 +166,10 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
                 },
             )
             scraped += 1
+            organize_note = _organize_one(media) if auto_organize else ""
             if report:
-                report(done=done, message=f"{done}/{total} {media['title'][:16]} ✓ {top['score']:.0f}分")
+                report(done=done,
+                       message=f"{done}/{total} {media['title'][:16]} ✓ {top['score']:.0f}分{organize_note}")
         except Exception as exc:
             failed += 1
             failed_items.append({"id": media["id"], "title": media["title"], "reason": str(exc)[:80]})
@@ -131,9 +180,21 @@ def auto_scrape_video(media_type=None, options=None, report=None, cancelled=None
         "scraped": scraped, "low_score": low_score, "failed": failed,
         "total": total, "provider": provider.name,
         "low_items": low_items[:50], "failed_items": failed_items[:50],
+        "organized": organized,
+        "organize_existing": organize_only,
+        "organize_deferred": organize_deferred,
+        "organize_failed": organize_failed[:50],
     }
+    message = f"完成 {done}/{total}：成功 {scraped}，低分跳过 {low_score}，失败 {failed}"
+    if auto_organize:
+        if organized:
+            message += f"；自动整理 {organized} 项（存量 {organize_only}）"
+        if organize_failed:
+            message += f"，{len(organize_failed)} 条整理失败"
+        if organize_deferred:
+            message += f"，{organize_deferred} 项删除待确认"
     return {
         "done": done,
-        "message": f"完成 {done}/{total}：成功 {scraped}，低分跳过 {low_score}，失败 {failed}",
+        "message": message,
         "results": results,
     }

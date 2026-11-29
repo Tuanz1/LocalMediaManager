@@ -1,12 +1,15 @@
 """Local Emby Media Manager - music module API."""
 import json
+import os
+import re
 import shutil
 import sqlite3
+import urllib.parse
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -14,12 +17,13 @@ import dialog
 import emby
 import playlists
 import services
+from config import DATA_DIR
 from db import connect, get_settings, init_db, now, row_to_dict, set_setting
 from metadata import field_snapshot, read_metadata
 import organizer
 from organizer import plan as organize_plan
 from scanner import scan_source
-from video_scanner import scan_video_source, regroup_tv_titles
+from video_scanner import scan_video_source, regroup_tv_titles, remote_fs_type
 from scrapers import get_scraper, list_providers
 from tasks import manager
 
@@ -47,7 +51,9 @@ async def cache_policy(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store, must-revalidate"
     return response
 
-FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+# Electron 打包态用 EMBY_FRONTEND_DIST 指向 resources 里的前端产物；开发态用仓库路径
+FRONTEND_DIST = Path(os.environ.get("EMBY_FRONTEND_DIST")
+                     or Path(__file__).resolve().parent.parent / "frontend" / "dist")
 
 
 class SourceIn(BaseModel):
@@ -56,6 +62,18 @@ class SourceIn(BaseModel):
     media_type: str = "music"
     min_size_mb: float = 0
     exclude_patterns: str = ""
+    # 云盘/网络挂载标记：None=未指定（自动识别），True/False=用户显式确认
+    is_cloud: bool | None = None
+
+
+class SourceCloudIn(BaseModel):
+    """用户手动确认某个数据源是否为云盘/网络挂载。"""
+    is_cloud: bool
+
+
+class SourceRefIn(BaseModel):
+    """只带一个可选 source_id 的请求体（扫描 / 重新归类）。"""
+    source_id: int | None = None
 
 
 class TrackUpdate(BaseModel):
@@ -184,19 +202,37 @@ def sources():
     return [row_to_dict(r) for r in rows]
 
 
+@app.post("/api/sources/probe-cloud")
+def probe_cloud(path: str = ""):
+    """探测路径是否位于云盘/网络挂载。自动识别失败时返回 detected=False，交给用户确认。"""
+    if not path:
+        raise HTTPException(400, "缺少路径")
+    target = Path(path).expanduser().resolve()
+    fs_type = remote_fs_type(target)
+    return {"path": str(target), "detected": bool(fs_type), "fs_type": fs_type}
+
+
 @app.post("/api/sources")
 def add_source(body: SourceIn):
     path = Path(body.path).expanduser().resolve()
     if not path.is_dir():
         raise HTTPException(400, "目录不存在")
     media_type = body.media_type if body.media_type in ("music", "movie", "tv") else "music"
+    # 云盘识别：用户显式指定优先；否则自动探测 mount 表。
+    auto_fs = remote_fs_type(path)
+    if body.is_cloud is None:
+        is_cloud = 1 if auto_fs else 0
+        cloud_auto = 1 if auto_fs else 0
+    else:
+        is_cloud = 1 if body.is_cloud else 0
+        cloud_auto = 0
     with connect() as conn:
         try:
             cur = conn.execute(
-                "INSERT INTO sources(path, name, media_type, min_size_mb, exclude_patterns, created_at) "
-                "VALUES(?,?,?,?,?,?)",
+                "INSERT INTO sources(path, name, media_type, min_size_mb, exclude_patterns, created_at, is_cloud, cloud_auto) "
+                "VALUES(?,?,?,?,?,?,?,?)",
                 (str(path), body.name or path.name, media_type, body.min_size_mb,
-                 body.exclude_patterns, now()),
+                 body.exclude_patterns, now(), is_cloud, cloud_auto),
             )
         except Exception:
             raise HTTPException(400, "该目录已添加")
@@ -209,7 +245,21 @@ def add_source(body: SourceIn):
     return {
         "id": source_id, "task_id": task_id, "path": str(path),
         "name": body.name or path.name, "media_type": media_type,
+        "is_cloud": bool(is_cloud), "cloud_auto": bool(cloud_auto),
     }
+
+
+@app.patch("/api/sources/{source_id}/cloud")
+def set_source_cloud(source_id: int, body: SourceCloudIn):
+    """用户手动确认/取消数据源的云盘标记。"""
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE sources SET is_cloud=?, cloud_auto=0 WHERE id=?",
+            (1 if body.is_cloud else 0, source_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(404, "数据源不存在")
+    return {"ok": True, "id": source_id, "is_cloud": body.is_cloud}
 
 
 @app.delete("/api/sources/{source_id}")
@@ -232,17 +282,19 @@ def delete_source(source_id: int):
 
 
 @app.post("/api/scan")
-def scan(source_id: int | None = None):
+def scan(source_id: int | None = None, body: SourceRefIn | None = None):
+    # source_id 既可走查询参数，也可放在请求体里（前端按媒体类型传体）
+    sid = body.source_id if body and body.source_id else source_id
     with connect() as conn:
-        if source_id:
-            rows = conn.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchall()
+        if sid:
+            rows = conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchall()
         else:
             rows = conn.execute("SELECT * FROM sources").fetchall()
     if not rows:
         raise HTTPException(404, "没有可扫描的数据源")
 
     def worker(report, cancelled):
-        errors, added, updated, removed = [], 0, 0, 0
+        errors, added, updated, removed, duplicates = [], 0, 0, 0, 0
         for i, source in enumerate(rows, 1):
             if report:
                 report(message=f"扫描数据源 {i}/{len(rows)}：{source['name']}")
@@ -251,12 +303,26 @@ def scan(source_id: int | None = None):
             added += result["added"]
             updated += result["updated"]
             removed += result["removed"]
+            duplicates += int(result.get("duplicates") or 0)
             errors.extend(result["errors"])
             if source["media_type"] == "tv":
                 regroup_tv_titles(source["id"])
-        return {"errors": errors, "message": f"扫描完成：新增 {added}，更新 {updated}，移除 {removed}"}
+        message = f"扫描完成：新增 {added}，更新 {updated}，移除 {removed}"
+        if duplicates:
+            message += f"，同集重复 {duplicates}（已保留画质最好的一份，文件未删除）"
+        return {"errors": errors, "message": message}
 
     return {"task_id": manager.run("scan", worker)}
+
+
+@app.get("/api/tasks")
+def recent_tasks(limit: int = 100):
+    """任务历史（供设置里的「任务记录」查看；任务中心只展示进行中/刚完成的任务）。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM tasks ORDER BY id DESC LIMIT ?", (max(1, min(limit, 500)),)
+        ).fetchall()
+    return [row_to_dict(r) for r in rows]
 
 
 @app.get("/api/tasks/{task_id}")
@@ -390,6 +456,11 @@ def _media_list(media_type, source_id=None, q="", year="", scraped="", page=1,
               (SELECT mf.resolution FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS resolution,
               (SELECT mf.format FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS format,
               (SELECT mf.codec FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS codec,
+              (SELECT mf.hdr FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS hdr,
+              (SELECT mf.audio_codec FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS audio_codec,
+              (SELECT mf.audio_channels FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS audio_channels,
+              (SELECT mf.frame_rate FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS frame_rate,
+              (SELECT mf.bitrate FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS bitrate,
               (SELECT mf.rel_path FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS sample_path,
               (SELECT te.rel_path FROM tv_episodes te WHERE te.title_id=mt.id ORDER BY te.id LIMIT 1) AS episode_path
             FROM media_titles mt {where}
@@ -472,11 +543,113 @@ def tv_tree(show_id: int):
     return seasons
 
 
+def _first_existing(paths):
+    for raw in paths:
+        if not raw:
+            continue
+        try:
+            path = Path(raw)
+            if path.is_file():
+                return path
+        except (OSError, TypeError, ValueError):
+            continue
+    return None
+
+
+def _season_poster_file(data):
+    """Local season poster: DB path first, then seasonNN-poster.jpg from scraping."""
+    candidates = [data.get("poster_path")]
+    try:
+        import video_artwork
+        root, _ = video_artwork._media_root("tv", data.get("title_id"))
+        if root:
+            num = int(data.get("season_number") or 0)
+            candidates += [
+                root / f"season{num:02d}-poster.jpg",
+                root / f"season{num:02d}-poster.png",
+                root / f"Season{num:02d}.jpg",
+            ]
+    except (OSError, ImportError, TypeError, ValueError):
+        pass
+    return _first_existing(candidates)
+
+
+def _episode_still_file(data):
+    """Local episode thumb: Emby 命名（与视频同名 -thumb）优先，再退回 SxxExx 旧式，最后查 DB。"""
+    sn = int(data.get("season_number") or 0)
+    en = int(data.get("episode_number") or 0)
+    candidates = []
+    # 分集归入 Season 目录后，剧照与视频同放，先查所在目录。
+    ep_path = data.get("path")
+    if ep_path:
+        stem = Path(ep_path).stem
+        candidates += [
+            Path(ep_path).parent / f"{stem}-thumb.jpg",
+            Path(ep_path).parent / f"{stem}-thumb.png",
+        ]
+    names = (
+        f"S{sn:02d}E{en:02d}-thumb.jpg",
+        f"S{sn:02d}E{en:02d}-thumb.png",
+        f"S{sn:02d}E{en:02d}.jpg",
+    )
+    if ep_path:
+        candidates += [Path(ep_path).parent / name for name in names]
+    candidates.append(data.get("still_path"))
+    try:
+        import video_artwork
+        root, _ = video_artwork._media_root("tv", data.get("title_id"))
+        if root:
+            candidates += [root / name for name in names]
+    except (OSError, ImportError, TypeError, ValueError):
+        pass
+    return _first_existing(candidates)
+
+
+@app.get("/api/tv/seasons/{season_id}")
+def tv_season_detail(season_id: int):
+    """Single season with its full episode list (for the detail panel)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT ts.*, mt.title AS show_title, mt.year AS show_year, mt.id AS show_id "
+            "FROM tv_seasons ts JOIN media_titles mt ON mt.id=ts.title_id WHERE ts.id=?",
+            (season_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "季不存在")
+        data = row_to_dict(row)
+        data["episodes"] = [row_to_dict(r) for r in conn.execute(
+            "SELECT * FROM tv_episodes WHERE season_id=? ORDER BY episode_number, id",
+            (season_id,),
+        ).fetchall()]
+    data["episode_count"] = len(data["episodes"]) or data.get("episode_count") or 0
+    data["has_poster"] = bool(_season_poster_file(data))
+    return data
+
+
+@app.get("/api/tv/episodes/{episode_id}")
+def tv_episode_detail(episode_id: int):
+    """Single episode with parent show info (for the detail panel)."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT te.*, mt.title AS show_title, mt.year AS show_year, mt.id AS show_id, "
+            "ts.title AS season_title "
+            "FROM tv_episodes te JOIN media_titles mt ON mt.id=te.title_id "
+            "LEFT JOIN tv_seasons ts ON ts.id=te.season_id WHERE te.id=?",
+            (episode_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "分集不存在")
+    data = row_to_dict(row)
+    data["has_still"] = bool(_episode_still_file(data))
+    return data
+
+
 @app.post("/api/tv/regroup")
-def tv_regroup(source_id: int | None = None):
+def tv_regroup(source_id: int | None = None, body: SourceRefIn | None = None):
+    sid = body.source_id if body and body.source_id else source_id
     task_id = manager.run(
         "scan",
-        lambda report, cancelled: regroup_tv_titles(source_id, report),
+        lambda report, cancelled: regroup_tv_titles(sid, report),
     )
     return {"task_id": task_id}
 
@@ -498,6 +671,12 @@ def media_detail(media_id: int):
             "SELECT * FROM tv_episodes WHERE title_id=? ORDER BY season_number, episode_number, id",
             (media_id,),
         ).fetchall()]
+    # 逐文件挂上本地/内嵌字幕信息：同目录只扫一次，避免整部剧重复 listdir。
+    dir_cache = {}
+    for group in ("files", "episodes"):
+        for item in data[group]:
+            item["subtitles"] = _sidecar_subtitles(item.get("path") or "", dir_cache)
+    with connect() as conn:
         data["images"] = [row_to_dict(r) for r in conn.execute(
             "SELECT * FROM media_images WHERE owner_type='title' AND owner_id=?", (media_id,)
         ).fetchall()]
@@ -508,12 +687,85 @@ def media_detail(media_id: int):
     return data
 
 
+# 字幕语言识别：文件名的语言后缀优先，其次常见语言名/代码。
+_SUB_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup"}
+_SUB_LANG = [
+    (r"zh[-_.]?(?:hans|cn|sg)|chs|简|sc\b", "简体中文"),
+    (r"zh[-_.]?(?:hant|tw|hk)|cht|繁|tc\b", "繁体中文"),
+    (r"\bchi|chinese|中文", "中文"),
+    (r"\beng?\b|english|英文", "英语"),
+    (r"\bjpn?\b|japanese|日文", "日语"),
+    (r"\bkor?\b|korean|韩文", "韩语"),
+]
+
+
+_EP_TOKEN = re.compile(r"[Ss](\d{1,3})[\s._-]*[Ee](\d{1,4})")
+
+
+def _ep_token(name):
+    """从文件名提取 (季, 集)，用于让字幕与视频按集号配对。"""
+    match = _EP_TOKEN.search(name or "")
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _sidecar_subtitles(path_str, cache=None):
+    """列出与视频同名（或同集号）的外挂字幕：语言、格式、是否强制/听障。"""
+    if not path_str:
+        return []
+    video = Path(path_str)
+    folder = video.parent
+    cache = cache if cache is not None else {}
+    entries = cache.get(str(folder))
+    if entries is None:
+        try:
+            entries = [p for p in folder.iterdir()
+                       if p.is_file() and p.suffix.lower() in _SUB_EXT]
+        except OSError:
+            entries = []
+        cache[str(folder)] = entries
+    stem = video.stem.lower()
+    video_ep = _ep_token(stem)
+    out = []
+    for sub in entries:
+        name = sub.stem
+        low = name.lower()
+        sub_ep = _ep_token(low)
+        # 归属判定：优先比 SxxExx 集号（字幕常用繁体/不同命名），
+        # 无集号时才退回文件名前缀匹配（电影场景）。
+        if video_ep and sub_ep:
+            if sub_ep != video_ep:
+                continue
+        elif video_ep or sub_ep:
+            if not (low.startswith(stem) or stem.startswith(low)):
+                continue
+        elif not (low == stem or low.startswith(stem + ".") or low.startswith(stem + "-")):
+            continue
+        tail = low.replace(stem, "", 1) if stem in low else low
+        lang = ""
+        for pattern, label in _SUB_LANG:
+            if re.search(pattern, tail) or re.search(pattern, low):
+                lang = label
+                break
+        out.append({
+            "file": sub.name,
+            "format": sub.suffix.lower().lstrip("."),
+            "language": lang or "未知",
+            "forced": bool(re.search(r"forced|强制", low)),
+            "sdh": bool(re.search(r"sdh|听障", low)),
+        })
+    return out
+
+
 # 1x1 transparent PNG — returned instead of 404 so <img> requests never
 # surface as "resource failed to load" in the browser console.
 _PLACEHOLDER_PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000a49444154789c6360000000020001e221bc330000000049454e44ae426082"
 )
+
+# 图片随刮削/重命名变化，禁用浏览器强缓存：每次请求重新校验，
+# 前端还会用 ?v=<版本号> 主动换 URL，避免旧海报/剧照残留。
+IMAGE_HEADERS = {"Cache-Control": "no-cache, max-age=0"}
 
 
 @app.get("/api/media/{media_id}/poster")
@@ -526,11 +778,39 @@ def media_poster(media_id: int):
             ).fetchone()
         path = Path(row["poster_path"]) if row and row["poster_path"] else None
         if path and path.is_file():
-            return FileResponse(path, media_type="image/jpeg")
+            return FileResponse(path, media_type="image/jpeg", headers=IMAGE_HEADERS)
     except (sqlite3.Error, OSError):
         # Transient DB/IO contention must not surface as a broken <img>.
         pass
-    return Response(content=_PLACEHOLDER_PNG, media_type="image/png")
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
+
+
+@app.get("/api/media/credits/{credit_id}/photo")
+def credit_photo(credit_id: int):
+    """演员/导演头像：本地已下载的走文件，TMDB 相对路径走图片代理。"""
+    try:
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT profile_path FROM media_credits WHERE id=?", (credit_id,)
+            ).fetchone()
+        raw = str((row["profile_path"] if row else "") or "")
+        if raw.startswith("http://") or raw.startswith("https://"):
+            return RedirectResponse(f"/api/image-proxy?url={urllib.parse.quote(raw, safe='')}")
+        if raw:
+            local = Path(raw)
+            if local.is_absolute() and local.is_file():
+                # 只允许读取应用数据目录里的头像文件，避免任意路径读取
+                try:
+                    local.resolve().relative_to(DATA_DIR.resolve())
+                    return FileResponse(local, media_type="image/jpeg", headers=IMAGE_HEADERS)
+                except ValueError:
+                    pass
+            elif not local.is_absolute():
+                url = "https://image.tmdb.org/t/p/w185/" + raw.lstrip("/")
+                return RedirectResponse(f"/api/image-proxy?url={urllib.parse.quote(url, safe='')}")
+    except (sqlite3.Error, OSError):
+        pass
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
 
 
 @app.get("/api/media/{media_id}/image/{image_id}")
@@ -545,10 +825,40 @@ def media_image(media_id: int, image_id: int):
         if row and row["local_path"]:
             path = Path(row["local_path"])
             if path.is_file():
-                return FileResponse(path)
+                return FileResponse(path, headers=IMAGE_HEADERS)
     except (sqlite3.Error, OSError):
         pass
-    return Response(content=_PLACEHOLDER_PNG, media_type="image/png")
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
+
+
+@app.get("/api/tv/seasons/{season_id}/poster")
+def tv_season_poster(season_id: int):
+    """Season poster from the DB path or the seasonNN-poster.jpg written by scraping."""
+    try:
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM tv_seasons WHERE id=?", (season_id,)).fetchone()
+        if row:
+            path = _season_poster_file(row_to_dict(row))
+            if path:
+                return FileResponse(path, headers=IMAGE_HEADERS)
+    except (sqlite3.Error, OSError, ValueError):
+        pass
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
+
+
+@app.get("/api/tv/episodes/{episode_id}/still")
+def tv_episode_still(episode_id: int):
+    """Episode still：优先 {视频文件名}-thumb.jpg（Emby 规则），再退回 SxxExx 旧式与 DB 路径。"""
+    try:
+        with connect() as conn:
+            row = conn.execute("SELECT * FROM tv_episodes WHERE id=?", (episode_id,)).fetchone()
+        if row:
+            path = _episode_still_file(row_to_dict(row))
+            if path:
+                return FileResponse(path, headers=IMAGE_HEADERS)
+    except (sqlite3.Error, OSError, ValueError):
+        pass
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
 
 
 @app.get("/api/media/{media_id}/technical")
@@ -591,9 +901,16 @@ class VideoApplyIn(BaseModel):
     score: float = 0
     download_images: bool | None = None
     generate_nfo: bool | None = None
+    as_task: bool = False  # True = 后台任务，返回 task_id 供右下角进度浮层跟踪
+    fetch_detail: bool = False  # True = 后端在任务内自行取详情并全量写入；前端选完候选即可确定，不必等详情加载
 
 
 class VideoEditIn(BaseModel):
+    updates: dict = {}
+
+
+class VideoBatchEditIn(BaseModel):
+    ids: list[int] = []
     updates: dict = {}
 
 
@@ -639,6 +956,37 @@ def video_detail(body: VideoDetailIn):
         raise HTTPException(500, f"获取详情失败：{exc}")
 
 
+def _auto_organize_after_scrape(media_id):
+    """刮削写入完成后按设置自动整理（只改名/归位，删除项留给人工确认）。"""
+    if not media_id:
+        return {"ok": True, "applied": 0, "skipped": True, "deferred_deletes": 0,
+                "message": "未开启自动整理", "errors": []}
+    try:
+        import video_naming
+        return video_naming.auto_organize(media_id)
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, GeneratorExit)):
+            raise
+        return {
+            "ok": False, "applied": 0, "deferred_deletes": 0,
+            "message": f"自动整理失败：{type(exc).__name__}",
+            "errors": [str(exc)],
+        }
+
+
+def _organize_suffix(organize):
+    """把自动整理结果压成一句提示后缀。"""
+    if not organize or organize.get("skipped"):
+        return ""
+    if organize.get("applied"):
+        return f"；已自动整理 {organize['applied']} 项"
+    if organize.get("deferred_deletes"):
+        return f"；另有 {organize['deferred_deletes']} 项待确认删除"
+    if organize.get("errors"):
+        return "；自动整理未完成（可手动检查命名）"
+    return ""
+
+
 @app.post("/api/scrape/video/apply")
 def video_apply(body: VideoApplyIn):
     try:
@@ -656,9 +1004,59 @@ def video_apply(body: VideoApplyIn):
             options["download_images"] = body.download_images
         if body.generate_nfo is not None:
             options["generate_nfo"] = body.generate_nfo
-        return video_write.apply_scrape(
-            body.media_id, body.incoming, body.detail or None, options
-        )
+        if body.as_task:
+            # 手动刮削也走任务队列：弹窗可立即关闭，进度由右下角浮层展示。
+            def worker(report, cancelled):
+                def progress(**kwargs):
+                    if not cancelled():
+                        report(**kwargs)
+
+                if cancelled():
+                    return {"done": 0, "message": "已取消"}
+                incoming, detail = body.incoming, body.detail or None
+                # 前端选中候选后立即确定，不等待详情加载完成：详情改为在后台任务内获取。
+                # 全量写入：selected_fields=None（写全部字段）、images={}（下全部图片）、
+                # force_fields 取锁定字段，行为与默认「刮削所有内容」一致。
+                if body.fetch_detail or not (incoming or detail):
+                    import video_scrape
+                    report(done=0, message="正在后台获取影片详情…")
+                    diff = video_scrape.media_detail_diff(
+                        body.media_id, body.provider, body.external_id)
+                    incoming, detail = diff["incoming"], diff["detail"]
+                    options["selected_fields"] = None
+                    options["images"] = {}
+                    options["force_fields"] = diff.get("locked_fields") or []
+                result = video_write.apply_scrape(
+                    body.media_id, incoming, detail,
+                    {**options, "progress": progress},
+                )
+                fields_n = len(result.get("fields_written") or [])
+                credits_n = result.get("credits_written") or 0
+                images_n = len((result.get("artwork") or {}).get("written") or [])
+                message = (
+                    f"刮削完成：{fields_n} 个字段、{credits_n} 位演职员、{images_n} 张图片"
+                )
+                organize = _auto_organize_after_scrape(body.media_id)
+                message += _organize_suffix(organize)
+                report(done=4, message=message)
+                return {"done": 4, "message": message,
+                        "results": {**result, "organize": organize}}
+
+            return {"task_id": manager.run("scrape_video_apply", worker, total=4)}
+        incoming, detail = body.incoming, body.detail or None
+        if body.fetch_detail or not (incoming or detail):
+            import video_scrape
+            diff = video_scrape.media_detail_diff(
+                body.media_id, body.provider, body.external_id)
+            incoming, detail = diff["incoming"], diff["detail"]
+            options["selected_fields"] = None
+            options["images"] = {}
+            options["force_fields"] = diff.get("locked_fields") or []
+        result = video_write.apply_scrape(body.media_id, incoming, detail, options)
+        organize = _auto_organize_after_scrape(body.media_id)
+        if isinstance(result, dict):
+            result = {**result, "organize": organize}
+        return result
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     except RuntimeError as exc:
@@ -688,7 +1086,15 @@ def tv_compare_apply(body: TvCompareApplyIn):
     """Write confirmed 季/集 mappings back to local episodes."""
     try:
         import tv_compare_write
-        return tv_compare_write.apply_compare(body.media_id, body.mappings)
+        result = tv_compare_write.apply_compare(body.media_id, body.mappings)
+        # 季集映射写完后，文件名里的 SxxExx 往往也需要跟着改，按设置一并整理
+        organize = _auto_organize_after_scrape(body.media_id)
+        if isinstance(result, dict):
+            result = {**result, "organize": organize}
+            if organize.get("applied"):
+                result["message"] = (result.get("message") or "") + \
+                    f"；已自动整理 {organize['applied']} 项"
+        return result
     except Exception as exc:
         raise HTTPException(500, f"写入剧集映射失败：{exc}")
 
@@ -704,11 +1110,42 @@ def video_edit(media_id: int, body: VideoEditIn):
         raise HTTPException(500, f"编辑失败：{exc}")
 
 
+@app.post("/api/media/batch-edit")
+def video_batch_edit(body: VideoBatchEditIn):
+    """Write the same field values to several movie/tv titles at once."""
+    ids = [int(i) for i in (body.ids or []) if i is not None]
+    updates = {k: v for k, v in (body.updates or {}).items()}
+    if not ids:
+        raise HTTPException(400, "请先选择要编辑的条目")
+    if not updates:
+        raise HTTPException(400, "没有需要写入的字段")
+    import video_write
+    updated = []
+    failed = []
+    for media_id in ids:
+        try:
+            res = video_write.edit_media(media_id, updates)
+            updated.append(media_id)
+        except Exception as exc:  # keep going, report per-item failure
+            failed.append({"id": media_id, "error": str(exc)[:160]})
+    return {
+        "ok": bool(updated),
+        "requested": len(ids),
+        "updated": len(updated),
+        "updated_ids": updated,
+        "failed": failed,
+        "fields": sorted(updates.keys()),
+    }
+
+
 class VideoAutoIn(BaseModel):
     media_type: str = ""
+    ids: list[int] = []  # 非空 = 只刮削选中条目（含已刮削的，按需重刮）
     min_score: float = 0  # 0 = use settings.video_match_threshold
     download_images: bool = True
     generate_nfo: bool = True
+    organize: str = ""  # '1' = 整理后强制按 Emby 规则改名归位（不受设置开关限制）
+    organize_existing: str = ""  # '1' = 已刮削条目也纳入，只整理不重刮
 
 
 @app.get("/api/video/providers/config")
@@ -733,9 +1170,12 @@ def video_providers_config():
 def video_auto_scrape(body: VideoAutoIn = VideoAutoIn()):
     import video_auto
     options = {
+        "ids": [int(i) for i in (body.ids or [])],
         "min_score": body.min_score,
         "download_images": body.download_images,
         "generate_nfo": body.generate_nfo,
+        "organize": body.organize,
+        "organize_existing": body.organize_existing,
     }
     media_type = body.media_type if body.media_type in ("movie", "tv") else None
     task_id = manager.run(
@@ -745,6 +1185,41 @@ def video_auto_scrape(body: VideoAutoIn = VideoAutoIn()):
         ),
     )
     return {"task_id": task_id}
+
+
+@app.get("/api/image-proxy")
+def image_proxy(url: str = ""):
+    """TMDB 图片走后端中转（可带刮削代理）。
+
+    客户端（平板浏览器/内嵌 webview）直连 image.tmdb.org 失败时会弹
+    「资源加载失败」之类的系统提示，打断其他操作。改为前端引用本接口，
+    失败返回 404，由 <img onError> 静默隐藏，不再出现任何弹窗。"""
+    from urllib.parse import unquote, urlparse
+    import httpx
+    target = unquote(url or "")
+    parsed = urlparse(target)
+    if parsed.scheme not in ("http", "https") or parsed.hostname != "image.tmdb.org":
+        raise HTTPException(400, "仅允许代理 image.tmdb.org 的图片")
+    settings = get_settings()
+    proxy = (settings.get("video_proxy") or "").strip()
+    kwargs = {
+        "trust_env": False, "timeout": 15, "follow_redirects": True,
+        "headers": {"User-Agent": "Mozilla/5.0 (EmbyMediaManager)"},
+    }
+    if proxy:
+        if "://" not in proxy:
+            proxy = "http://" + proxy
+        kwargs["proxy"] = proxy
+    try:
+        with httpx.Client(**kwargs) as client:
+            resp = client.get(target)
+            resp.raise_for_status()
+            content = resp.content
+            ctype = resp.headers.get("content-type", "image/jpeg")
+    except Exception:
+        raise HTTPException(404, "图片拉取失败")
+    return Response(content=content, media_type=ctype,
+                    headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/api/tracks/{track_id}")
@@ -1143,6 +1618,15 @@ def emby_test():
         raise HTTPException(400, str(exc))
 
 
+@app.post("/api/emby/refresh")
+def emby_refresh():
+    """通知 Emby 重新扫描媒体库（刮削/重命名后同步磁盘名称）。"""
+    try:
+        return emby.refresh_library()
+    except emby.EmbyError as exc:
+        raise HTTPException(400, str(exc))
+
+
 @app.post("/api/playlists/{playlist_id}/sync")
 def playlists_sync(playlist_id: int):
     result = playlists.get_playlist(playlist_id)
@@ -1252,6 +1736,59 @@ def media_trailers(media_id: int):
         return {"trailers": (detail or {}).get("trailers") or []}
     except Exception:
         return {"trailers": []}
+
+
+class NamingApplyIn(BaseModel):
+    paths: list[str] = []  # 空 = 全部；否则只处理这些当前路径
+
+
+@app.get("/api/media/{media_id}/naming")
+def media_naming_check(media_id: int):
+    """Check whether the title's folder/file names follow Emby conventions."""
+    try:
+        import video_naming
+        return video_naming.check_media(media_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"命名检查失败：{exc}")
+
+
+@app.post("/api/media/{media_id}/naming/apply")
+def media_naming_apply(media_id: int, body: NamingApplyIn = NamingApplyIn()):
+    """Rename the selected entries to Emby-compliant names (files + folders)."""
+    try:
+        import video_naming
+        return video_naming.apply_media(media_id, body.paths)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"重命名失败：{exc}")
+    except BaseException as exc:
+        # SystemExit 等 BaseException 若逃出线程会结束整个 uvicorn 进程，
+        # 这里兜住并转成普通错误，保证服务不因单次整理失败而退出。
+        if isinstance(exc, (KeyboardInterrupt, GeneratorExit)):
+            raise
+        raise HTTPException(500, f"重命名被系统拦截：{type(exc).__name__}")
+
+
+@app.post("/api/media/{media_id}/naming/organize")
+def media_naming_organize(media_id: int):
+    """按 Emby 规则整理该条目：只改名/移动，删除项留给人工确认。"""
+    try:
+        import video_naming
+        return video_naming.auto_organize(media_id, force=True)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        # 例如网盘源默认只读：属于可解释的业务限制，不是服务端故障
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"整理失败：{exc}")
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, GeneratorExit)):
+            raise
+        raise HTTPException(500, f"整理被系统拦截：{type(exc).__name__}")
 
 
 if FRONTEND_DIST.is_dir():

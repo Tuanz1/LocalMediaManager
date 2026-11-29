@@ -1,0 +1,56 @@
+{
+  "name": "emby-media-manager",
+  "productName": "Emby Media Manager",
+  "private": true,
+  "version": "0.1.0",
+  "description": "本地媒体库管理工作台（macOS 原生应用）",
+  "main": "electron/main.cjs",
+  "author": "ricklee",
+  "license": "MIT",
+  "scripts": {
+    "dev": "electron .",
+    "build:web": "cd frontend && npm run build",
+    "build:sidecar": "bash scripts/build-sidecar.sh",
+    "dist:mac": "npm run build:web && npm run build:sidecar && electron-builder --mac --arm64",
+    "dist:mac:fast": "electron-builder --mac --arm64"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.ricklee.emby-media-manager",
+    "productName": "Emby Media Manager",
+    "directories": {
+      "output": "release",
+      "buildResources": "electron/build"
+    },
+    "files": [
+      "electron/**/*",
+      "!electron/build/iconset"
+    ],
+    "extraResources": [
+      {
+        "from": "frontend/dist",
+        "to": "frontend-dist"
+      },
+      {
+        "from": "backend/dist-sidecar/emby-backend",
+        "to": "backend/emby-backend"
+      }
+    ],
+    "mac": {
+      "category": "public.app-category.entertainment",
+      "target": ["dmg", "zip"],
+      "icon": "electron/build/icon.icns",
+      "darkModeSupport": true,
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "NSHighResolutionCapable": true
+      }
+    },
+    "dmg": {
+      "title": "Emby Media Manager ${version}"
+    }
+  }
+}

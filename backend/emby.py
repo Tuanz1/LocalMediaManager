@@ -62,6 +62,22 @@ def test_connection():
         raise EmbyError(f"连接 Emby 失败：{exc}")
 
 
+def refresh_library():
+    """通知 Emby 立即扫描媒体库，让重命名后的磁盘文件与 NFO 生效。"""
+    url, key = _config()
+    try:
+        with _client(url, key) as client:
+            # POST /emby/Library/Refresh 触发全库扫描；Emby 会重新读取磁盘
+            # 文件名与 NFO <title>，修正刮削/重命名后仍显示旧名的问题。
+            r = client.post("/emby/Library/Refresh")
+            r.raise_for_status()
+            return {"ok": True, "message": "已通知 Emby 开始扫描媒体库"}
+    except EmbyError:
+        raise
+    except Exception as exc:
+        raise EmbyError(f"通知 Emby 刷新失败：{exc}")
+
+
 def list_audio_items():
     """Return {normalized_path: emby_item_id} for all audio items in Emby."""
     url, key = _config()

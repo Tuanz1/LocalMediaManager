@@ -6,8 +6,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from config import DATA_DIR
-from db import connect, now
+from db import connect, get_settings, now
 from video_artwork import _media_root
+from video_scanner import is_remote_path
 
 NFO_BACKUP_DIR = DATA_DIR / "backups" / "nfo"
 
@@ -199,9 +200,27 @@ def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrit
                 )
                 if r["path"]
             }
+            row = conn.execute(
+                "SELECT episode_order FROM media_titles WHERE id=?", (media_id,)
+            ).fetchone()
+        absolute = bool(row and (row["episode_order"] or "") == "absolute")
+        offsets = {}
+        if absolute:
+            from video_write import _absolute_offsets
+            offsets = _absolute_offsets(detail)
+
+        # 网盘挂载上逐个写上千个 NFO 会产生上千次远端小文件写入，
+        # 超过上限时只写剧集/季级 NFO。
+        remote = is_remote_path(root)
+        limit = int(get_settings().get("remote_nfo_limit") or 200)
+        skip_episode_nfo = remote and len(ep_paths) > limit
+
         for season in (detail or {}).get("seasons") or []:
             num = season.get("season_number")
             if num is None:
+                continue
+            # 绝对集号只有第 1 季与之对应，其余 TMDB 季不生成 season.nfo
+            if absolute and int(num) != 1:
                 continue
             season_dir = _season_dir(root, num)
             if season_dir:
@@ -214,10 +233,63 @@ def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrit
                     season_dir / "season.nfo",
                     '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(sroot, encoding="unicode"),
                 )
+            if skip_episode_nfo:
+                continue
             for ep in season.get("episodes") or []:
                 en = ep.get("episode_number")
-                video_path = ep_paths.get((num, en))
+                key_num, key_ep = num, en
+                if absolute:
+                    if int(num) not in offsets:
+                        continue
+                    key_num, key_ep = 1, offsets[int(num)] + int(en)
+                video_path = ep_paths.get((key_num, key_ep))
                 if not video_path:
                     continue
                 write(Path(video_path).with_suffix(".nfo"), build_episode_nfo(ep))
     return written
+
+
+def sync_existing_nfo_title(media_id, media_type, title_value):
+    """把已刮削的中文片名同步到磁盘上已存在的 NFO 的 <title> 字段。
+
+    generate_nfo 默认不覆盖已存在 NFO（保护用户自有元数据），但这样 Emby
+    扫描磁盘读到的仍是旧片名（如 IMDb 英文名 / 重命名前的标题）。这里只改
+    <title> 一个节点，其他字段（用户改过的简介、评分、演员）一律不动，
+    刮削写入和命名整理后各调一次，确保 Emby 显示与刮削结果一致。
+    """
+    if not title_value:
+        return []
+    root, sample = _media_root(media_type, media_id)
+    if not root:
+        return []
+    candidates = []
+    if media_type == "movie":
+        candidates.append(root / "movie.nfo")
+        if sample:
+            candidate = Path(sample).with_suffix(".nfo")
+            if candidate.parent == root:
+                candidates.insert(0, candidate)
+    else:
+        candidates.append(root / "tvshow.nfo")
+    updated = []
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            tree = ET.parse(path)
+            r = tree.getroot()
+        except (OSError, ET.ParseError):
+            continue
+        cur = r.find("title")
+        if cur is not None and (cur.text or "") == str(title_value):
+            continue
+        if cur is None:
+            cur = ET.SubElement(r, "title")
+        cur.text = str(title_value)
+        try:
+            ET.indent(r, space="  ")
+            _atomic_write(path, '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(r, encoding="unicode"))
+            updated.append(str(path))
+        except OSError:
+            continue
+    return updated

@@ -7,7 +7,13 @@ from .base import VideoProvider, normalize_candidate, normalize_detail
 from .cache import cache_get, cache_set
 
 API = "https://api.themoviedb.org/3"
+# api.themoviedb.org 在国内网络经常被阻断（DNS/SNI 均不通），而
+# api.tmdb.org 是同一套接口的备用域名，可直连。请求失败时自动切换。
+API_FALLBACK = "https://api.tmdb.org/3"
 IMAGE_BASE = "https://image.tmdb.org/t/p/"
+
+# 进程内记住当前可用的 API 域名，避免每次请求都先撞一次被墙的域名。
+_ACTIVE_BASE = {"url": API}
 
 
 class TMDBProvider(VideoProvider):
@@ -29,6 +35,27 @@ class TMDBProvider(VideoProvider):
         if extra:
             params.update(extra)
         return params
+
+    def _get_json(self, url, params=None, headers=None, retries=3):
+        """主域名失败时自动切到备用域名，并记住可用的那个。"""
+        base = _ACTIVE_BASE["url"]
+        for prefix in (API, API_FALLBACK):
+            if url.startswith(prefix):
+                url = base + url[len(prefix):]
+                break
+        try:
+            return super()._get_json(url, params, headers, retries)
+        except Exception as exc:
+            other = API_FALLBACK if base == API else API
+            alt = other + url[len(base):] if url.startswith(base) else ""
+            if not alt:
+                raise
+            try:
+                data = super()._get_json(alt, params, headers, retries)
+            except Exception:
+                raise exc
+            _ACTIVE_BASE["url"] = other
+            return data
 
     def _image_url(self, path, size="w780"):
         if not path:
@@ -92,6 +119,17 @@ class TMDBProvider(VideoProvider):
                 ) or collection
             except Exception:
                 detail["collection"] = collection
+        # append_to_response=images 默认只返回当前语言的图片，中文条目经常
+        # 只有几张海报、没有背景图。背景图/Logo 需要单独带语言参数再取一次。
+        if not (detail.get("images") or {}).get("backdrops"):
+            try:
+                lang = (self.language or "zh-CN").split("-")[0]
+                detail["images"] = self._get_json(
+                    API + f"/{media_type}/{external_id}/images",
+                    params=self._params({"include_image_language": f"{lang},en,null"}),
+                ) or detail.get("images") or {}
+            except Exception:
+                pass
         cache_set(cache_key, detail)
         return detail
 

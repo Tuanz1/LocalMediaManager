@@ -53,8 +53,29 @@ class IMDbEnricher(VideoProvider):
                     return detail
             except Exception:
                 return detail
-        detail["imdb_rating"] = data.get("imdbRating") or ""
-        detail["imdb_votes"] = data.get("imdbVotes") or ""
+        def _num(text):
+            """'6.3' / '49,658' / '37%' / '47/100' → float，失败返回 0。"""
+            try:
+                s = str(text or "").strip().replace(",", "")
+                if not s or s == "N/A":
+                    return 0
+                if "/" in s:
+                    s = s.split("/", 1)[0]
+                s = s.rstrip("%")
+                return float(s)
+            except Exception:
+                return 0
+
+        detail["imdb_rating"] = _num(data.get("imdbRating"))
+        detail["imdb_votes"] = int(_num(data.get("imdbVotes")))
+        # OMDb 的 Ratings 数组同时给出烂番茄/Metacritic，归一到 0-100 整数。
+        for source in (data.get("Ratings") or []):
+            name = str(source.get("Source") or "")
+            val = _num(source.get("Value"))
+            if "rotten" in name.lower() or "tomato" in name.lower():
+                detail["rotten_tomatoes"] = int(val)
+            elif "metacritic" in name.lower():
+                detail["metacritic"] = int(val)
         if not detail.get("overview") and data.get("Plot"):
             detail["overview"] = data["Plot"]
         if not detail.get("runtime") and data.get("Runtime"):

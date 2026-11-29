@@ -1,10 +1,49 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { api, deleteConfirm } from './api'
+import { notify } from './notify'
+import { assetUrl, tmdbProxy } from './mediaAssets'
+import { BrandIcon, SourceSelect } from './brandIcons'
 
 export const FIELD_LABELS = {
   title: '标题', artist: '艺术家', album_artist: '专辑艺术家', album: '专辑',
   genre: '流派', year: '年份', track: '曲目号', disc: '碟号', composer: '作曲',
   comment: '注释', lyrics: '歌词', language: '语言', bpm: 'BPM', copyright: '版权',
+}
+
+// 评分统一显示一位小数；0 / 空值视为未评分。
+export function formatRating(value, fallback = '-') {
+  if (value === null || value === undefined || value === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return fallback
+  return n.toFixed(1)
+}
+
+// 影视刮削可配置项（电影/节目共用），顺序与后端 field_map / 图片类型一致。
+export const VIDEO_SCRAPE_FIELDS = [
+  ['title', '标题'], ['original_title', '原题目'], ['year', '年份'], ['release_date', '发行日期'],
+  ['overview', '简介'], ['tagline', '副标题'], ['rating', '评分'], ['runtime', '片长'],
+  ['genres', '类型'], ['countries', '国家/地区'], ['languages', '语言'], ['studios', '工作室'],
+  ['networks', '播出网络'], ['status', '状态'], ['certification', '分级'],
+]
+export const VIDEO_SCRAPE_IMAGES = [
+  ['poster', '海报'], ['fanart', '背景图'], ['banner', '横幅 / Logo'],
+  ['season', '季海报'], ['thumb', '分集剧照'],
+]
+export const VIDEO_SCRAPE_KEYS = [
+  ...VIDEO_SCRAPE_FIELDS.map(([k]) => k), ...VIDEO_SCRAPE_IMAGES.map(([k]) => k),
+]
+// 默认全部勾选：所有字段 + 所有图片类型，打开刮削即可直接确定。
+export const DEFAULT_VIDEO_SCRAPE_CONTENT = VIDEO_SCRAPE_KEYS.join(',')
+
+export function parseScrapePrefs(value) {
+  // 显式保存的空串表示"什么都不刮"，不能回退到默认，否则清空选择无效。
+  const raw = (value === undefined || value === null)
+    ? DEFAULT_VIDEO_SCRAPE_CONTENT : String(value)
+  return new Set(raw.split(',').map((x) => x.trim()).filter(Boolean))
+}
+
+export function serializeScrapePrefs(fields, images) {
+  return VIDEO_SCRAPE_KEYS.filter((k) => fields[k] || images[k]).join(',')
 }
 
 // 统一主题应用入口：light / dark / system
@@ -215,9 +254,9 @@ export function BatchScrapeModal({ ids, settings, onClose, onStarted, onDone }) 
           <p className="muted">对每首曲目自动搜索、挑选最匹配的候选并写入元数据。低分匹配会跳过，不会误写。刮削仅修改标签、不改动音频流，因此不生成整文件备份（可在操作记录中查看字段变更）；手动编辑仍会备份。</p>
           <div className="grid two">
             <label className="stacked"><span>数据源</span>
-              <select value={provider} onChange={(e) => setProvider(e.target.value)}>
+              <SourceSelect value={provider} onChange={(e) => setProvider(e.target.value)}>
                 {providers.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-              </select>
+              </SourceSelect>
             </label>
             <label className="stacked"><span>搜索方式</span>
               <select value={kind} onChange={(e) => setKind(e.target.value)}>
@@ -303,8 +342,9 @@ export function MarkScrapedModal({ ids, onClose, onDone }) {
     setBusy(true); setMessage('')
     try {
       const res = await api.markScraped(body)
-      setMessage(`已更新 ${res.updated} 首（${res.scraped ? '标记为已刮削' : '清除标记'}）`)
       await onDone?.()
+      onClose?.()
+      notify(`已更新 ${res.updated} 首（${res.scraped ? '标记为已刮削' : '清除标记'}）`)
     } catch (e) { setMessage(`失败：${e.message}`) }
     finally { setBusy(false) }
   }
@@ -378,9 +418,9 @@ export function ArtistArtworkModal({ ids, settings, onClose, onStarted, onDone }
           <p className="muted">按每首曲目的艺术家名搜索头像，保存为该艺人文件夹内的 <code>folder.jpg</code>，Emby 音乐库会自动读取作为艺人头像。已是 Emby 推荐的「艺人/专辑/歌曲」结构才能定位到艺人文件夹；同一艺人只下载一次。</p>
           <div className="grid two">
             <label className="stacked"><span>首选数据源（无结果时自动尝试其他源）</span>
-              <select value={provider} onChange={(e) => setProvider(e.target.value)}>
+              <SourceSelect value={provider} onChange={(e) => setProvider(e.target.value)}>
                 {providers.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-              </select>
+              </SourceSelect>
             </label>
             <label className="check-field end"><input type="checkbox" checked={overwrite} onChange={(e) => setOverwrite(e.target.checked)} /><span>覆盖已有的 folder.jpg</span></label>
           </div>
@@ -629,9 +669,9 @@ export function ScrapeModal({ track, ids, onClose, onStarted, onDone }) {
       }} /> : (
         <>
           <div className="row">
-            <select value={provider} onChange={(e) => setProvider(e.target.value)}>
+            <SourceSelect value={provider} onChange={(e) => setProvider(e.target.value)}>
               {providers.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
-            </select>
+            </SourceSelect>
             <select value={kind} onChange={(e) => setKind(e.target.value)}>
               <option value="album">按专辑</option>
               <option value="song">按歌曲</option>
@@ -873,63 +913,186 @@ export function OrganizeModal({ ids, sourceId, settings, sources = [], onClose, 
   )
 }
 
+// 设置菜单只保留已实现的页面：删除了原来 9 个「后续阶段开放」占位页与
+// 无任何点击行为的「媒体中心预设」；影视的真实开关都在各自「刮削器」页。
 const SETTINGS_TREE = [
   { id: 'general', label: '常规', children: [
     { id: 'ui', label: '界面设置' },
     { id: 'stats', label: '统计' },
     { id: 'operations', label: '操作记录' },
+    { id: 'taskhistory', label: '任务记录' },
   ] },
-  { id: 'preset', label: '媒体中心预设' },
   { id: 'music', label: '音乐', children: [
+    { id: 'music-dirs', label: '媒体库目录' },
     { id: 'music-scraper', label: '刮削器' },
     { id: 'music-images', label: '图片与歌词' },
     { id: 'music-organize', label: '整理与命名' },
     { id: 'emby', label: 'Emby 同步' },
   ] },
   { id: 'movie', label: '电影', children: [
-    { id: 'movie-scraper', label: '刮削器' },
-    { id: 'movie-images', label: '图片' },
-    { id: 'movie-nfo', label: 'NFO 设置' },
-    { id: 'movie-subtitle', label: '字幕' },
-    { id: 'movie-rename', label: '重命名规则' },
+    { id: 'movie-dirs', label: '媒体库目录' },
+    { id: 'movie-scraper', label: '刮削器（含 NFO / 图片 / 命名）' },
   ] },
-  { id: 'tv', label: '电视节目', children: [
-    { id: 'tv-ui', label: '界面设置' },
+  { id: 'tv', label: '节目', children: [
     { id: 'tv-dirs', label: '媒体库目录' },
-    { id: 'tv-scraper', label: '刮削器选项' },
-    { id: 'tv-images', label: '图片' },
-    { id: 'tv-nfo', label: 'NFO 设置' },
-    { id: 'tv-subtitle', label: '字幕' },
+    { id: 'tv-scraper', label: '刮削器（含 NFO / 图片）' },
   ] },
   { id: 'automation', label: '自动化', children: [
-    { id: 'auto-scrape', label: '自动刮削' },
-    { id: 'auto-rename', label: '自动重命名' },
+    { id: 'auto-scrape', label: '整理全库（说明）' },
+    { id: 'auto-rename', label: '刮削后自动整理' },
   ] },
 ]
 
 const SETTINGS_TITLES = {
-  ui: '界面设置', stats: '统计', operations: '操作记录', preset: '媒体中心预设',
+  ui: '界面设置', stats: '统计', operations: '操作记录', taskhistory: '任务记录',
+  'music-dirs': '音乐 · 媒体库目录',
   'music-scraper': '音乐 · 刮削器', 'music-images': '音乐 · 图片与歌词',
   'music-organize': '音乐 · 整理与命名', emby: 'Emby 同步',
-  'movie-scraper': '电影 · 刮削器', 'movie-images': '电影 · 图片',
-  'movie-nfo': '电影 · NFO 设置', 'movie-subtitle': '电影 · 字幕', 'movie-rename': '电影 · 重命名规则',
-  'tv-ui': '电视节目 · 界面设置', 'tv-dirs': '电视节目 · 媒体库目录',
-  'tv-scraper': '电视节目 · 刮削器选项', 'tv-images': '电视节目 · 图片',
-  'tv-nfo': '电视节目 · NFO 设置', 'tv-subtitle': '电视节目 · 字幕',
-  'auto-scrape': '自动化 · 自动刮削', 'auto-rename': '自动化 · 自动重命名',
+  'movie-dirs': '电影 · 媒体库目录', 'movie-scraper': '电影 · 刮削器（含 NFO / 图片 / 命名）',
+  'tv-dirs': '节目 · 媒体库目录', 'tv-scraper': '节目 · 刮削器（含 NFO / 图片）',
+  'auto-scrape': '整理全库（说明）', 'auto-rename': '自动化 · 刮削后自动整理',
 }
 
-function PlaceholderSettings({ title, lines }) {
+const DIR_LABELS = { music: '音乐', movie: '电影', tv: '节目' }
+const DIR_COUNT_LABELS = { music: '首', movie: '部', tv: '集' }
+
+// 音乐 / 电影 / 节目 三个模块的媒体库目录：可增可减，改动立即生效
+function MediaDirsSettings({ mediaType, sources = [], onSourcesChanged, onTask }) {
+  const label = DIR_LABELS[mediaType] || '媒体'
+  const [path, setPath] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  // 云盘识别：value=null 未确认（后端自动识别）/true 云盘 /false 本地；auto 表示来自自动识别
+  const [cloudState, setCloudState] = useState({ value: null, auto: false, fs: '' })
+  const list = sources.filter((s) => (s.media_type || 'music') === mediaType)
+
+  const probePath = async (target) => {
+    if (!target) { setCloudState({ value: null, auto: false, fs: '' }); return }
+    try {
+      const res = await api.probeCloud(target)
+      setCloudState(res.detected
+        ? { value: true, auto: true, fs: res.fs_type }
+        : { value: null, auto: false, fs: '' })
+    } catch (_) {
+      setCloudState({ value: null, auto: false, fs: '' })
+    }
+  }
+
+  const toggleCloud = () => {
+    setCloudState((prev) => ({ value: !prev.value, auto: false, fs: prev.fs }))
+  }
+
+  const countOf = (s) => {
+    if ((s.media_type || 'music') === 'music') return `${s.track_count || 0} 首`
+    if (s.media_type === 'movie') return `${s.movie_count || 0} 部`
+    return `${s.episode_count || 0} 集`
+  }
+
+  const pick = async () => {
+    setBusy(true); setMsg('')
+    try {
+      const picked = await api.pickFolder(`选择${label}目录`)
+      if (picked.path) { setPath(picked.path); await probePath(picked.path) }
+      else if (picked.error) setMsg(`无法打开系统目录选择器：${picked.error}，请在下方手动输入路径`)
+    } catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  }
+
+  const add = async () => {
+    const value = path.trim()
+    if (!value) { setMsg('请先选择或输入目录路径'); return }
+    setBusy(true); setMsg('')
+    try {
+      // value=null 时不传 is_cloud，交给后端自动识别；用户确认过则显式传值。
+      const body = { path: value, media_type: mediaType }
+      if (cloudState.value !== null) body.is_cloud = cloudState.value
+      const res = await api.addSource(body)
+      setPath(''); setCloudState({ value: null, auto: false, fs: '' })
+      const cloudTip = res.is_cloud ? (res.cloud_auto ? '（自动识别为云盘）' : '（已标记为云盘）') : ''
+      setMsg(`已添加「${res.name}」，正在后台扫描…${cloudTip}`)
+      onTask?.(res.task_id)
+      onSourcesChanged?.()
+    } catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  }
+
+  const remove = async (source) => {
+    if (!window.confirm(`删除目录「${source.name}」？只清理索引，不会删除磁盘文件。`)) return
+    setBusy(true); setMsg('')
+    try {
+      await api.deleteSource(source.id)
+      setMsg(`已删除「${source.name}」`)
+      onSourcesChanged?.()
+    } catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  }
+
+  const rescan = async (source) => {
+    setBusy(true); setMsg('')
+    try {
+      const res = await api.scan(source.id)
+      setMsg(`正在重新扫描「${source.name}」…`)
+      onTask?.(res.task_id)
+    } catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  }
+
+  const toggleSourceCloud = async (source) => {
+    const next = !source.is_cloud
+    setBusy(true); setMsg('')
+    try {
+      await api.setSourceCloud(source.id, next)
+      setMsg(`已将「${source.name}」标记为${next ? '云盘' : '本地目录'}`)
+      onSourcesChanged?.()
+    } catch (e) { setMsg(e.message) } finally { setBusy(false) }
+  }
+
   return (
-    <div className="settings-placeholder">
-      <strong>{title}</strong>
-      {lines.map((line) => <p className="muted small" key={line}>{line}</p>)}
-      <span className="tag pending">后续阶段开放</span>
-    </div>
+    <>
+      <div className="settings-section">
+        <strong>{label}媒体库目录</strong>
+        <span className="muted small">可添加多个目录。添加后立即在后台扫描并更新索引；点「更新」重新扫描单个目录，「删除」只清理数据库记录，不会删除磁盘文件。</span>
+        <div className="dir-add">
+          <input value={path} placeholder={`/Volumes/Media/${label}`}
+            onChange={(e) => { setPath(e.target.value); probePath(e.target.value) }}
+            onKeyDown={(e) => { if (e.key === 'Enter') add() }} />
+          <button type="button" className={`cloud-toggle ${cloudState.value ? 'on' : ''}`}
+            title={cloudState.value === null ? '云盘/网络挂载：自动识别，或点击手动标记' : (cloudState.value ? '已标记为云盘，点击改为本地' : '本地目录，点击标记为云盘')}
+            onClick={toggleCloud}>☁</button>
+          <button type="button" className="btn subtle small-btn" onClick={pick} disabled={busy}>浏览…</button>
+          <button type="button" className="btn small-btn" onClick={add} disabled={busy || !path.trim()}>+ 添加目录</button>
+        </div>
+        {cloudState.value !== null && (
+          <span className="muted small">
+            {cloudState.auto && cloudState.fs
+              ? `☁ 自动识别为云盘/网络挂载（${cloudState.fs}）`
+              : (cloudState.value ? '☁ 已手动标记为云盘' : '本地目录')}
+          </span>
+        )}
+        {!!msg && <span className="muted small">{msg}</span>}
+      </div>
+      {list.length === 0 ? (
+        <p className="muted small">还没有添加{label}目录。</p>
+      ) : (
+        <div className="dir-list">
+          {list.map((source) => (
+            <div className="dir-item" key={source.id}>
+              <div className="dir-main">
+                <strong>{source.name}{source.is_cloud ? ' ☁' : ''}</strong>
+                <span className="dir-path" title={source.path}>{source.path}</span>
+              </div>
+              <span className="dir-count">{countOf(source)}</span>
+              <button type="button" className={`cloud-toggle ${source.is_cloud ? 'on' : ''}`} disabled={busy}
+                title={source.is_cloud ? '已标记为云盘，点击改为本地' : '点击标记为云盘/网络挂载'}
+                onClick={() => toggleSourceCloud(source)}>☁</button>
+              <button type="button" className="btn subtle small-btn" disabled={busy} onClick={() => rescan(source)}>更新</button>
+              <button type="button" className="btn danger small-btn" disabled={busy} onClick={() => remove(source)}>删除</button>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="muted small">共 {list.length} 个{label}目录 · 共 {list.reduce((sum, s) => sum + ((s.media_type === 'tv' ? s.episode_count : (s.media_type === 'movie' ? s.movie_count : s.track_count)) || 0), 0)} {DIR_COUNT_LABELS[mediaType] || '条'}</p>
+    </>
   )
 }
 
-export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onChanged }) {
+export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onChanged, sources = [], onSourcesChanged, onTask }) {
   const [form, setForm] = useState(settings)
   const [active, setActive] = useState('ui')
   const [query, setQuery] = useState('')
@@ -938,11 +1101,13 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
   const [cookieMsg, setCookieMsg] = useState('')
   const [stats, setStats] = useState(null)
   const [ops, setOps] = useState([])
+  const [recentTasks, setRecentTasks] = useState([])
   const [dataError, setDataError] = useState('')
 
   useEffect(() => {
     if (active === 'stats') api.stats().then(setStats).catch((e) => setDataError(e.message))
     if (active === 'operations') api.operations().then(setOps).catch((e) => setDataError(e.message))
+    if (active === 'taskhistory') api.recentTasks().then(setRecentTasks).catch((e) => setDataError(e.message))
   }, [active])
 
   const save = async () => {
@@ -987,7 +1152,22 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
     </label>
   )
 
-  // 影视刮削器配置（电影/电视共用同一套 Provider 设置）
+  // 默认刮削内容：保存后在刮削窗口选中候选时自动套用。
+  const defaultPrefs = parseScrapePrefs(form.video_scrape_content)
+  const toggleScrapePref = (key) => {
+    const next = new Set(defaultPrefs)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    setForm({ ...form, video_scrape_content: VIDEO_SCRAPE_KEYS.filter((k) => next.has(k)).join(',') })
+  }
+  const renderScrapePrefs = (items, prefix) => items.map(([key, label]) => (
+    <label className="pref-item" key={`${prefix}-${key}`}>
+      <input type="checkbox" checked={defaultPrefs.has(key)} onChange={() => toggleScrapePref(key)} />
+      <span>{label}</span>
+    </label>
+  ))
+
+  // 影视刮削器配置（电影/节目共用同一套 Provider 设置）
   const videoScraperForm = () => (
     <>
       <div className="settings-section">
@@ -1020,6 +1200,8 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
       <div className="settings-section">
         <strong>刮削与写入</strong>
         {checkField('generate_nfo', '刮削时生成 NFO（Emby 规范）')}
+        {checkField('auto_organize', '刮削完成后自动整理文件（按 Emby 规则改名归位）')}
+        <span className="muted small">开启后，电影/剧集刮削写入完成即自动改名并归位（剧集统一进 Season 01、系列电影拍平到媒体库根目录）。自动整理只做改名/移动，<b>删除无效文件与空目录仍需你在「检查命名」里确认</b>。</span>
         <label className="stacked"><span>匹配接受分数线（0-100）</span>
           <input type="number" min="0" max="100" value={form.video_match_threshold || '75'}
             onChange={(e) => setForm({ ...form, video_match_threshold: e.target.value })} />
@@ -1033,6 +1215,25 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
             onChange={(e) => setForm({ ...form, video_proxy: e.target.value })} placeholder="http://127.0.0.1:7897" />
         </label>
         <span className="muted small">国内网络可能无法直连 TMDB。填入本地代理地址后，仅刮削请求走代理，不影响浏览器访问本机服务。低于分数线的候选会跳过，仅保留供人工确认；手动编辑过的字段自动锁定，不被覆盖。</span>
+      </div>
+      <div className="settings-section">
+        <strong>需要刮削的内容（默认选择）</strong>
+        <span className="muted small">保存后，下次选中条目/候选时自动套用以下勾选，无需重复选择。也可在刮削窗口点「存为默认」更新。</span>
+        {checkField('video_scrape_auto_apply', '选中候选时自动套用默认内容')}
+        <div className="pref-grid">
+          <span className="pref-caption">字段</span>
+          {renderScrapePrefs(VIDEO_SCRAPE_FIELDS, 'field')}
+        </div>
+        <div className="pref-grid">
+          <span className="pref-caption">图片</span>
+          {renderScrapePrefs(VIDEO_SCRAPE_IMAGES, 'image')}
+        </div>
+        <div className="pref-options">
+          {checkField('video_download_images', '下载勾选图片')}
+          {checkField('video_generate_nfo', '生成 NFO')}
+          {checkField('video_no_overwrite', '不覆盖手动锁定字段')}
+        </div>
+        <button type="button" className="btn subtle small-btn" onClick={() => setForm({ ...form, video_scrape_content: DEFAULT_VIDEO_SCRAPE_CONTENT })}>恢复默认选择</button>
       </div>
     </>
   )
@@ -1107,24 +1308,32 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
             ))}
           </>
         )
-      case 'preset':
+      case 'taskhistory':
         return (
           <>
-            <span className="muted small">为媒体中心设置优化配置（快速设置媒体管理软件的 NFO 兼容格式与艺术图文件名）。当前仅 Emby 可用，其它预设将后续支持。</span>
-            <div className="preset-grid">
-              {['Kodi v17+', 'XBMC/Kodi <v17', 'Plex', 'Jellyfin', 'Emby', 'MediaPortal 1.x', 'MediaPortal 2.x'].map((name) => (
-                <button key={name} className={`btn ${name === 'Emby' ? '' : 'subtle'}`} disabled={name !== 'Emby'}>{name}</button>
-              ))}
-            </div>
+            <span className="muted small">任务中心会自动清除已完成的任务，这里保留最近 100 条完整记录。</span>
+            {recentTasks.length === 0 && <p className="muted">还没有任务记录。</p>}
+            {recentTasks.map((task) => (
+              <div className="operation" key={task.id}>
+                <div><strong>{task.kind}</strong>
+                  <span className={`status ${task.status || ''}`} style={{ marginLeft: 8 }}>{task.status}</span>
+                  <span className="muted small" style={{ marginLeft: 8 }}>#{task.id} · {task.created_at}</span>
+                </div>
+                <div className="muted small">{task.message || '—'}</div>
+                {!!task.errors?.length && <div className="muted small" style={{ color: 'var(--danger-ink)' }}>错误：{task.errors.join('；')}</div>}
+              </div>
+            ))}
           </>
         )
+      case 'music-dirs':
+        return <MediaDirsSettings mediaType="music" sources={sources} onSourcesChanged={onSourcesChanged} onTask={onTask} />
       case 'music-scraper':
         return (
           <>
             <label className="stacked"><span>默认刮削源</span>
-              <select value={form.scraper_provider || ''} onChange={(e) => setForm({ ...form, scraper_provider: e.target.value })}>
+              <SourceSelect value={form.scraper_provider || ''} onChange={(e) => setForm({ ...form, scraper_provider: e.target.value })}>
                 <option value="netease">网易云音乐</option><option value="qq">QQ音乐</option><option value="migu">咪咕音乐</option>
-              </select>
+              </SourceSelect>
             </label>
             <div className="settings-section">
               <strong>网易云账户 Cookie（可选）</strong>
@@ -1175,65 +1384,47 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
                 onSaved(ok)
               } catch (e) { alert(e.message) }
             }}>测试连接</button>
+            <button className="btn subtle small-btn" onClick={async () => {
+              try {
+                const res = await api.embyRefresh()
+                alert(res.message || '已通知 Emby 刷新')
+              } catch (e) { alert(e.message) }
+            }}>刷新 Emby 媒体库</button>
+            <p className="muted small">刮削或重命名后，若 Emby 仍显示旧片名，点此让它重新扫描磁盘（会读取新文件名与 NFO）。也可在 Emby 后台手动扫描。</p>
           </>
         )
       case 'auto-scrape':
         return (
           <>
-            <span className="muted small">自动刮削会处理全部未刮削条目：优先网易云，无法匹配时依次尝试 QQ 音乐、咪咕，并补全封面、歌词与艺人头像。进度在右下角任务浮层显示。</span>
-            <div className="settings-section"><strong>当前默认源</strong><span className="muted small">{{ netease: '网易云音乐', qq: 'QQ音乐', migu: '咪咕音乐' }[form.scraper_provider] || '网易云音乐'}</span></div>
+            <span className="muted small">「整理全库」是主界面的操作按钮，会处理全部未刮削条目：音乐优先网易云、无法匹配时依次尝试 QQ 音乐、咪咕并补全封面/歌词；影视按 TMDB 刮削。此处仅说明其默认行为，没有独立开关；进度在列表下方任务中心显示。</span>
+            <div className="settings-section"><strong>音乐当前默认源</strong>
+              <span className="muted small source-inline">
+                <BrandIcon name={form.scraper_provider || 'netease'} alt="" />
+                {{ netease: '网易云音乐', qq: 'QQ音乐', migu: '咪咕音乐' }[form.scraper_provider] || '网易云音乐'}
+              </span>
+            </div>
           </>
         )
+      case 'movie-dirs':
+        return <MediaDirsSettings mediaType="movie" sources={sources} onSourcesChanged={onSourcesChanged} onTask={onTask} />
       case 'movie-scraper':
         return videoScraperForm()
-      case 'movie-images':
-        return <PlaceholderSettings title="电影图片" lines={[
-          '将支持海报 poster、背景 fanart、横幅 banner、剧照与演员头像。',
-          '图片按 Emby 友好命名保存到影片目录。',
-        ]} />
-      case 'movie-nfo':
-        return <PlaceholderSettings title="电影 NFO" lines={[
-          '已确认：首期生成 NFO，并保留全局开关。',
-          '将生成 movie.nfo，包含简介、演员、评分等信息。',
-        ]} />
-      case 'movie-subtitle':
-        return <PlaceholderSettings title="电影字幕" lines={[
-          '已确认：只做本地字幕发现与整理，不自动下载字幕。',
-          '将支持同名字幕识别、语言后缀规范化与缺失提示。',
-        ]} />
-      case 'movie-rename':
-        return <PlaceholderSettings title="电影重命名规则" lines={[
-          '默认模板：Movies/{title} ({year})/{title} ({year}).ext',
-          '支持执行前预览、冲突策略、回滚与空目录清理。',
-        ]} />
-      case 'tv-ui':
-        return <PlaceholderSettings title="电视节目界面设置" lines={[
-          '当前列表为剧集 → 季 → 分集三级树形结构，点击箭头逐层展开。',
-          '后续将支持自定义列与排序字段。',
-        ]} />
       case 'tv-dirs':
-        return <PlaceholderSettings title="电视节目媒体库目录" lines={[
-          '在左侧面板通过「添加目录」并选择媒体类型为「电视」即可新增。',
-          '每个目录可配置排除词、最小文件大小与字幕扫描。',
-        ]} />
+        return <MediaDirsSettings mediaType="tv" sources={sources} onSourcesChanged={onSourcesChanged} onTask={onTask} />
       case 'tv-scraper':
         return videoScraperForm()
-      case 'tv-images':
-        return <PlaceholderSettings title="电视节目图片" lines={[
-          '将支持剧集海报/背景、季海报、单集剧照与演员头像。',
-        ]} />
-      case 'tv-nfo':
-        return <PlaceholderSettings title="电视节目 NFO" lines={[
-          '将生成 tvshow.nfo、season.nfo 与 SxxExx.nfo。',
-        ]} />
-      case 'tv-subtitle':
-        return <PlaceholderSettings title="电视节目字幕" lines={[
-          '仅整理本地字幕，不自动下载。',
-        ]} />
       case 'auto-rename':
-        return <PlaceholderSettings title="自动重命名" lines={[
-          '扫描完成后自动整理新条目的功能将在后续阶段开放。',
-        ]} />
+        return (
+          <>
+            <span className="muted small">此项与「电影 / 节目 → 刮削器」里的同名开关是同一份配置，在任何一处修改都生效。这里的开关控制刮削写入后是否立即按 Emby 规则改名归位。</span>
+            <div className="settings-section">
+              <strong>刮削后自动整理</strong>
+              {checkField('auto_organize', '刮削完成后自动整理文件（按 Emby 规则改名归位）')}
+              {checkField('generate_nfo', '刮削时生成 NFO（Emby 规范）')}
+              <span className="muted small">开启后，电影/节目刮削写入完成即自动改名归位（剧集统一进 Season NN、系列电影拍平到媒体库根目录）。自动整理只做改名/移动，<b>删除无效文件与空目录仍需你在「检查命名」里确认</b>。</span>
+            </div>
+          </>
+        )
       default:
         return <p className="muted">请选择左侧设置项。</p>
     }
@@ -1330,88 +1521,374 @@ export function StatsModal({ onClose }) {
   )
 }
 
+// 季 / 分集详情面板：点击节目列表里的季或集，在右侧展示对应信息。
+const fmtMinutes = (seconds) => {
+  const n = Number(seconds)
+  if (!Number.isFinite(n) || n <= 0) return '-'
+  const m = Math.floor(n / 60)
+  const s = Math.round(n % 60)
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+const fmtBytes = (bytes) => {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n <= 0) return '-'
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`
+  return `${(n / 1024 ** 2).toFixed(1)} MB`
+}
+// 第 0 季 = Emby 的 Specials
+const seasonName = (n) => (Number(n) === 0 ? '特别篇' : `第 ${n} 季`)
+// 兜底展示：文件名去掉扩展名、发布组前缀和纯技术性括号块（分辨率/编码/音轨）
+const fileName = (rel) => {
+  let name = String(rel || '').split('/').pop().replace(/\.[A-Za-z0-9]{2,4}$/, '')
+  name = name.replace(/^\s*\[[^\]]*\]\s*/, '')
+  name = name.replace(/\s*\[([^\]]*)\]/g, (m, core) =>
+    (/[\u3040-\u30ff\u4e00-\u9fff]/.test(core) ? m : ''))
+  name = name.replace(/[._]+/g, ' ').replace(/\s{2,}/g, ' ').trim()
+  return name || String(rel || '').split('/').pop()
+}
+
+export function TvNodeDetail({ node, onBack, onOpenShow, onOpenEpisode, refreshKey = 0 }) {
+  const [data, setData] = useState(null)
+  const [error, setError] = useState('')
+  const type = node?.type || 'season'
+  const nodeId = node?.id
+
+  // 只有切换到另一个季/集时才清空，刮削后的刷新保留旧内容直接替换，避免闪一下"读取中"
+  const lastKeyRef = useRef('')
+  useEffect(() => {
+    let alive = true
+    const key = `${type}:${nodeId}`
+    if (lastKeyRef.current !== key) {
+      lastKeyRef.current = key
+      setData(null); setError('')
+    }
+    const req = type === 'season' ? api.tvSeason(nodeId) : api.tvEpisode(nodeId)
+    req.then((d) => { if (alive) setData(d) })
+      .catch((e) => { if (alive) setError(e.message) })
+    return () => { alive = false }
+  }, [type, nodeId, refreshKey])
+
+  if (!data) {
+    return (
+      <>
+        <div className="detail-head">
+          <div className="cover-box"><div className="no-cover">…</div></div>
+          <div>
+            <h2>{type === 'season' ? '季信息' : '分集信息'}</h2>
+            <p className="muted">{error || '正在读取…'}</p>
+          </div>
+        </div>
+        <div className="detail-actions"><button className="btn subtle" onClick={onBack}>返回</button></div>
+      </>
+    )
+  }
+
+  const showLine = [data.show_title, data.show_year].filter(Boolean).join(' · ')
+
+  if (type === 'season') {
+    const episodes = data.episodes || []
+    return (
+      <>
+        <div className="detail-head tv-node-head">
+          <div className="cover-box">
+            {data.has_poster
+              ? <img src={assetUrl(`/api/tv/seasons/${data.id}/poster`)} alt="季海报" onError={(e) => { e.currentTarget.style.display = 'none' }} />
+              : <div className="no-cover">无海报</div>}
+          </div>
+          <div>
+            <h2>{data.title || seasonName(data.season_number)}</h2>
+            <p className="muted">{showLine || '节目'}</p>
+          </div>
+        </div>
+        <div className="detail-scroll">
+          <div className="section-head">季信息</div>
+          <div className="form-grid">
+            <label><span>所属剧集</span><input readOnly value={data.show_title || ''} /></label>
+            <label><span>季号</span><input readOnly value={data.season_number === 0 ? '0（特别篇）' : (data.season_number ?? '')} /></label>
+            <label><span>播出日期</span><input readOnly value={data.air_date || '未知'} /></label>
+            <label><span>集数</span><input readOnly value={episodes.length || data.episode_count || 0} /></label>
+          </div>
+          <div className="section-head">简介</div>
+          <p className="muted small">{data.overview || '暂无简介'}</p>
+          <div className="section-head">本季分集（{episodes.length}）</div>
+          <div className="tv-ep-list">
+            {episodes.map((ep, idx) => (
+              <button type="button" className="tv-ep-row" key={ep.id}
+                onClick={() => onOpenEpisode?.(ep.id)} title={ep.title || ep.rel_path || '查看分集信息'}>
+                <span className="episode-badge">
+                  {ep.episode_number ? `E${String(ep.episode_number).padStart(2, '0')}` : `#${idx + 1}`}
+                </span>
+                <span className="tv-ep-name">{ep.title || fileName(ep.rel_path) || '未命名'}</span>
+                {ep.air_date && <span className="muted tv-ep-date">{ep.air_date}</span>}
+              </button>
+            ))}
+            {!episodes.length && <p className="muted small">本季暂无分集</p>}
+          </div>
+        </div>
+        <div className="detail-actions">
+          <button className="btn subtle" onClick={onBack}>返回</button>
+          <button className="btn subtle" onClick={onOpenShow}>查看剧集详情</button>
+        </div>
+      </>
+    )
+  }
+
+  const se = data.episode_number
+    ? `S${String(data.season_number || 0).padStart(2, '0')}E${String(data.episode_number).padStart(2, '0')}`
+    : `S${String(data.season_number || 0).padStart(2, '0')}E??`
+  return (
+    <>
+      <div className="detail-head tv-node-head">
+        <div className="cover-box tv-still-box">
+          {data.has_still
+            ? <img src={assetUrl(`/api/tv/episodes/${data.id}/still`)} alt="剧照" onError={(e) => { e.currentTarget.style.display = 'none' }} />
+            : <div className="no-cover">无剧照</div>}
+        </div>
+        <div>
+          <h2>{data.title || (data.episode_number ? `第 ${data.episode_number} 集` : '未命名分集')}</h2>
+          <p className="muted">{showLine ? `${showLine} · ${se}` : se}</p>
+        </div>
+      </div>
+      <div className="detail-scroll">
+        <div className="section-head">分集信息</div>
+        <div className="form-grid">
+          <label><span>所属剧集</span><input readOnly value={data.show_title || ''} /></label>
+          <label><span>季 / 集</span><input readOnly value={se} /></label>
+          <label><span>播出日期</span><input readOnly value={data.air_date || '未知'} /></label>
+          <label><span>时长</span><input readOnly value={fmtMinutes(data.duration)} /></label>
+          <label><span>分辨率</span><input readOnly value={data.resolution || ''} /></label>
+          <label><span>格式</span><input readOnly value={data.format || ''} /></label>
+          <label><span>视频编码</span><input readOnly value={[data.codec, data.hdr].filter(Boolean).join(' / ')} /></label>
+          <label><span>音频</span><input readOnly value={[data.audio_codec, data.audio_channels].filter(Boolean).join(' / ')} /></label>
+          <label><span>码率</span><input readOnly value={data.bitrate ? `${data.bitrate} kbps` : ''} /></label>
+          <label><span>文件大小</span><input readOnly value={fmtBytes(data.size)} /></label>
+          <label><span>字幕</span><input readOnly value={data.has_subtitle ? '有' : '无'} /></label>
+          <label><span>NFO</span><input readOnly value={data.has_nfo ? '有' : '无'} /></label>
+        </div>
+        <div className="section-head">简介</div>
+        <p className="muted small">{data.overview || '暂无简介'}</p>
+        <div className="section-head">文件</div>
+        <div className="file-info">
+          <div><span>路径</span><b>{data.rel_path || data.path || '-'}</b></div>
+          {data.tmdb_id && <div><span>TMDB</span><b>{data.tmdb_id}</b></div>}
+          {data.imdb_id && <div><span>IMDb</span><b>{data.imdb_id}</b></div>}
+        </div>
+      </div>
+      <div className="detail-actions">
+        <button className="btn subtle" onClick={onBack}>返回</button>
+        <button className="btn subtle" onClick={onOpenShow}>查看剧集详情</button>
+      </div>
+    </>
+  )
+}
+
+// 影视批量编辑：只写入勾选的字段，写入后这些字段会被标记为手动锁定。
+const VIDEO_BATCH_FIELDS = [
+  ['title', '标题'], ['original_title', '原名'], ['year', '年份'],
+  ['release_date', '上映日期'], ['rating', '评分'], ['runtime', '时长（分钟）'],
+  ['genres', '类型'], ['countries', '地区'], ['languages', '语言'],
+  ['studios', '制作公司'], ['networks', '播出网络'], ['status', '状态'],
+  ['certification', '分级'], ['tagline', '标语'], ['overview', '简介'],
+]
+
+export function VideoBatchModal({ ids, onClose, onDone }) {
+  const [enabled, setEnabled] = useState({})
+  const [values, setValues] = useState({})
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+
+  const submit = async () => {
+    const updates = {}
+    Object.keys(enabled).forEach((key) => { if (enabled[key]) updates[key] = values[key] || '' })
+    if (!Object.keys(updates).length) { setMsg('请先勾选要修改的字段'); return }
+    setBusy(true); setMsg('')
+    try {
+      const res = await api.videoBatchEdit(ids, updates)
+      const failed = (res.failed || []).length
+      await onDone?.()
+      if (failed) {
+        setMsg(`已更新 ${res.updated} / ${res.requested} 个条目，${failed} 个失败`)
+      } else {
+        onClose?.()
+        notify(`已更新 ${res.updated} 个条目`)
+      }
+    } catch (e) { setMsg(e.message) }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <Modal title={`批量编辑 · 已选 ${ids.length} 个条目`} onClose={onClose} wide>
+      {msg && <p className="hint-text">{msg}</p>}
+      <p className="muted small">只写入勾选的字段，留空会清空该字段。写入后这些字段会被标记为手动锁定，自动刮削不再覆盖。</p>
+      <div className="grid three video-batch-grid">
+        {VIDEO_BATCH_FIELDS.map(([key, label]) => (
+          <label className="check-field" key={key}>
+            <input type="checkbox" checked={!!enabled[key]}
+              onChange={(e) => setEnabled({ ...enabled, [key]: e.target.checked })} />
+            <span className="field-label">{label}</span>
+            <input value={values[key] || ''} disabled={!enabled[key]}
+              onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
+          </label>
+        ))}
+      </div>
+      <div className="modal-actions">
+        <button className="btn" disabled={busy || !ids.length} onClick={submit}>写入选中条目</button>
+        <button className="btn subtle" onClick={onClose}>取消</button>
+      </div>
+    </Modal>
+  )
+}
+
 // 影视刮削弹窗（M2）：搜索候选 → 差异确认 → 写入
-export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
+export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved, onClose, onDone, onCompare }) {
   const [query, setQuery] = useState(media.title || '')
   const [result, setResult] = useState(null)
   const [diff, setDiff] = useState(null)
   const [selected, setSelected] = useState(null)
+  // 默认勾选来自设置；每次新条目打开弹窗都会按当前设置初始化。
+  const [prefs, setPrefs] = useState(() => parseScrapePrefs(settings.video_scrape_content))
+  const [autoApply, setAutoApply] = useState(settings.video_scrape_auto_apply !== '0')
   const [fieldSel, setFieldSel] = useState({})
   const [imageSel, setImageSel] = useState({})
-  const [noOverwrite, setNoOverwrite] = useState(false)
-  const [wantImages, setWantImages] = useState(true)
-  const [wantNfo, setWantNfo] = useState(true)
+  const [noOverwrite, setNoOverwrite] = useState(settings.video_no_overwrite === '1')
+  const [wantImages, setWantImages] = useState(settings.video_download_images !== '0')
+  const [wantNfo, setWantNfo] = useState(settings.video_generate_nfo !== '0')
   const [busy, setBusy] = useState(false)
+  const [searching, setSearching] = useState(false)
   const [msg, setMsg] = useState('')
   // Only the newest search/pick may update state; stale responses are dropped
   // so switching candidates never shows the previously selected item's detail.
   const reqRef = useRef(0)
+  // 新搜索会 abort 上一个请求：用户改错片名后立即重搜，不等旧任务返回。
+  const searchAbortRef = useRef(null)
+  // TV: 选中候选即后台预取剧集比较数据，缓存按候选 ID 保存，切换候选不会互相覆盖。
+  const compareCacheRef = useRef({})
+  const [compareReady, setCompareReady] = useState({})
 
-  const doSearch = async (q) => {
-    const reqId = ++reqRef.current
-    setBusy(true); setMsg('')
-    try {
-      const res = await api.videoScrapeSearch({ media_id: media.id, query: q || '' })
-      if (reqId !== reqRef.current) return
-      setResult(res); setSelected(null); setDiff(null)
-      if (res.is_mock) setMsg('当前未配置 TMDB API Key，正在使用离线示例数据演示流程。可在设置中填入 Key 刮削真实元数据。')
-    } catch (e) { if (reqId === reqRef.current) setMsg(e.message) }
-    finally { if (reqId === reqRef.current) setBusy(false) }
+  const prefetchTvCompare = (externalId) => {
+    if (media.media_type !== 'tv' || !externalId || !onCompare) return
+    const key = String(externalId)
+    if (compareCacheRef.current[key]) return
+    api.tvCompare({
+      media_id: media.id, provider: result?.provider || 'tmdb', external_id: key,
+    }).then((data) => {
+      compareCacheRef.current[key] = data
+      setCompareReady({ ...compareCacheRef.current })
+    }).catch(() => {
+      // 预取失败不影响本次刮削；打开比较窗口时仍会重新请求。
+    })
   }
 
-  useEffect(() => { doSearch(media.title || '') }, [])
-
-  const pickCandidate = async (cand) => {
+  const doSearch = async (q) => {
+    // 旧搜索直接中止，旧的详情请求也一并失效；界面只认最新一次搜索。
+    if (searchAbortRef.current) searchAbortRef.current.abort()
+    const controller = new AbortController()
+    searchAbortRef.current = controller
+    // 注意：同一次操作里只递增一次 reqRef，否则旧响应可能因 reqId 巧合相等而混入。
     const reqId = ++reqRef.current
-    setSelected(cand); setBusy(true); setMsg('')
+    setBusy(true); setSearching(true); setMsg('')
     try {
-      const d = await api.videoScrapeDetail({
-        media_id: media.id, provider: result.provider, external_id: cand.external_id,
-      })
+      const res = await api.videoScrapeSearch(
+        { media_id: media.id, query: q || '' },
+        { signal: controller.signal },
+      )
+      if (reqId !== reqRef.current) return
+      searchAbortRef.current = null
+      setResult(res); setSelected(null); setDiff(null)
+      // 搜索框回填后端实际使用的查询词（已剥掉【】[] 等标签），所见即所搜
+      if (res.query) setQuery(res.query)
+      if (res.is_mock) setMsg('当前未配置 TMDB API Key，正在使用离线示例数据演示流程。可在设置中填入 Key 刮削真实元数据。')
+    } catch (e) {
+      if (e?.name === 'AbortError' || controller.signal.aborted) return
+      if (reqId === reqRef.current) setMsg(e.message)
+    } finally {
+      if (reqId === reqRef.current) { setBusy(false); setSearching(false) }
+    }
+  }
+
+  useEffect(() => {
+    doSearch(media.title || '')
+    return () => { if (searchAbortRef.current) searchAbortRef.current.abort() }
+  }, [])
+
+  const pickCandidate = (cand) => {
+    // 选中即可确定：详情只用于右侧预览，改为非阻塞加载，不占用「确定」按钮。
+    const reqId = ++reqRef.current
+    setSelected(cand); setDiff(null); setMsg('')
+    prefetchTvCompare(cand.external_id)
+    // 详情仅用于展示差异/海报预览；后台确定时由后端自行重新拉取并全量写入。
+    api.videoScrapeDetail({
+      media_id: media.id, provider: result.provider, external_id: cand.external_id,
+    }).then((d) => {
       if (reqId !== reqRef.current) return
       setDiff(d)
-      const init = {}; const IMG = {}
-      (d.fields || []).forEach((f) => { init[f.key] = !!f.selected })
-      (d.images || []).forEach((i) => { IMG[i.key] = !!i.selected })
+      const init = {}
+      const IMG = {}
+      for (const f of (d.fields || [])) init[f.key] = autoApply ? prefs.has(f.key) : !!f.selected
+      for (const i of (d.images || [])) IMG[i.key] = autoApply ? prefs.has(i.key) : !!i.selected
+      if (!Object.values(init).some(Boolean) && !Object.values(IMG).some(Boolean)) {
+        for (const f of (d.fields || [])) init[f.key] = true
+        for (const i of (d.images || [])) IMG[i.key] = true
+      }
       setFieldSel(init); setImageSel(IMG)
-    } catch (e) { if (reqId === reqRef.current) setMsg(e.message) }
-    finally { if (reqId === reqRef.current) setBusy(false) }
+    }).catch(() => { /* 预览失败不影响确定：后端任务会自行取详情 */ })
   }
 
   const doApply = async () => {
     if (!selected) return
     setBusy(true); setMsg('')
     try {
-      // External IDs are not part of the visible diff list but must always be
-      // persisted, otherwise artwork/NFO and IMDb enrichment lack their IDs.
-      const selectedFields = [...Object.keys(fieldSel).filter((k) => fieldSel[k]),
-        'tmdb_id', 'imdb_id', 'tmdb_collection_id', 'collection_name']
-      const forceFields = noOverwrite ? [] : (diff?.fields || []).filter((f) => f.locked && fieldSel[f.key]).map((f) => f.key)
+      // 选中候选后立即执行：只传标识，详情由后端在后台任务内获取并全量写入。
+      // 这样「确定」不再等待详情加载，进度/结果统一在任务中心查看。
       const res = await api.videoScrapeApply({
         media_id: media.id, provider: result.provider,
         external_id: selected.external_id,
-        incoming: diff.incoming || {}, detail: diff.detail || {},
-        selected_fields: selectedFields, force_fields: forceFields,
-        images: Object.fromEntries((diff.images || []).map((i) => [i.key, { selected: !!imageSel[i.key] }])),
+        fetch_detail: true,
         download_images: wantImages, generate_nfo: wantNfo,
         query: query || result.query, score: selected.score || 0,
+        as_task: true,
       })
-      setMsg(`写入成功：${res.fields_written.length} 个字段，${res.credits_written} 位演职员，${(res.nfo || []).length} 个 NFO`)
-      await onDone?.()
-      setTimeout(() => onClose(), 700)
+      // 写入转入后台任务：立即关闭刮削页面，进度交给页面底部任务中心。
+      if (res?.task_id) onStarted?.(res.task_id)
+      onClose?.()
     } catch (e) { setMsg(e.message) }
     finally { setBusy(false) }
+  }
+
+  const saveAsDefault = async () => {
+    if (!diff) { setMsg('请先选择候选，再保存默认内容'); return }
+    const content = serializeScrapePrefs(fieldSel, imageSel)
+    try {
+      const saved = await api.saveSettings({
+        video_scrape_content: content,
+        video_scrape_auto_apply: '1',
+        video_download_images: wantImages ? '1' : '0',
+        video_generate_nfo: wantNfo ? '1' : '0',
+        video_no_overwrite: noOverwrite ? '1' : '0',
+      })
+      setPrefs(parseScrapePrefs(content)); setAutoApply(true)
+      onPrefsSaved?.(saved)
+      setMsg('已存为默认：下次选中条目会自动套用这些勾选')
+    } catch (e) { setMsg(e.message) }
   }
 
   const detail = diff?.detail || {}
   const credits = detail.credits || {}
   const cast = credits.cast || []
   const crew = credits.crew || []
-  const detailPoster = detail.poster_url || selected?.poster_url || ''
+  const detailPoster = tmdbProxy(detail.poster_url || selected?.poster_url || '')
   const toggleField = (key) => setFieldSel((s) => ({ ...s, [key]: !s[key] }))
+  // 紧凑信息条数据：评分/片长/日期/类型/导演(主创)/主演前 3，取代整页演员表
+  // detail 是 provider 原始返回：genres 可能是 [{name}] 数组或 pipe 字符串
+  const metaGenres = (Array.isArray(detail.genres)
+    ? detail.genres.map((g) => (typeof g === 'string' ? g : g?.name || ''))
+    : String(detail.genres || '').split('|')).filter(Boolean).slice(0, 4)
+  const directors = crew.filter((p) => p.job === 'Director').map((p) => p.name).slice(0, 2).join(' / ')
+  const creators = crew.filter((p) => ['Creator', 'Writer', 'Screenplay'].includes(p.job)).map((p) => p.name).slice(0, 2).join(' / ')
+  const topCast = cast.slice(0, 3).map((p) => p.name).join(' / ')
 
   return (
-    <Modal title={`搜索${media.media_type === 'tv' ? '电视节目' : '电影'} · ${media.title}`} onClose={onClose} wide className="scrape-modal">
+    <Modal title={`搜索${media.media_type === 'tv' ? '节目' : '电影'} · ${media.title}`} onClose={onClose} wide className="scrape-modal">
       {busy && <p className="muted small">处理中…</p>}
       {msg && <p className="hint-text">{msg}</p>}
 
@@ -1428,7 +1905,7 @@ export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
         <select disabled title="语言">
           <option>中文 (简体) (zh)</option>
         </select>
-        <button className="btn" disabled={busy} onClick={() => doSearch(query)}>搜索</button>
+        <button className="btn" title="修改片名后可直接重新搜索，旧搜索会立即中止" onClick={() => doSearch(query)}>{searching ? '搜索中…' : '搜索'}</button>
       </div>
 
       <div className="tmm-main">
@@ -1453,7 +1930,7 @@ export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
               })}
             </tbody>
           </table>
-          {!result?.candidates?.length && <p className="muted small" style={{ padding: 12 }}>没有找到候选，换个关键词试试。</p>}
+          {/* 始终保留候选表格骨架：无结果时只显示空表，不额外提示。 */}
         </div>
 
         <div className="tmm-detail">
@@ -1476,27 +1953,34 @@ export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
                   <span>首播 {selected.release_date || selected.year || '-'}</span>
                   <span>季数 {(detail.seasons || []).length || '-'}</span>
                   <span>集数 {(detail.seasons || []).reduce((n, s) => n + (s.episodes || []).length, 0) || '-'}</span>
-                  {detail.networks?.[0] && <span>电视网 {typeof detail.networks[0] === 'string' ? detail.networks[0] : detail.networks[0].name}</span>}
+                  {detail.networks?.[0] && <span>播出网络 {typeof detail.networks[0] === 'string' ? detail.networks[0] : detail.networks[0].name}</span>}
                   {detail.status && <span>状态 {detail.status}</span>}
+                  {compareReady[selected.external_id] && <span className="pref-ready">剧集目录已就绪</span>}
                 </div>
               )}
-              <table className="tmm-table tmm-credits">
-                <thead><tr><th>名称</th><th>角色</th></tr></thead>
-                <tbody>
-                  {cast.slice(0, 30).map((p, i) => (
-                    <tr key={`c${i}`}><td>{p.name}</td><td>{p.character || '演员'}</td></tr>
-                  ))}
-                  {crew.filter((p) => ['Director', 'Writer', 'Screenplay', 'Creator'].includes(p.job)).slice(0, 10).map((p, i) => (
-                    <tr key={`w${i}`}><td>{p.name}</td><td>{p.job}</td></tr>
-                  ))}
-                  {!cast.length && !crew.length && <tr><td colSpan="2" className="muted">暂无演职员信息</td></tr>}
-                </tbody>
-              </table>
-              <div className="tmm-detail-actions">
-                <button className="btn subtle small-btn" title="查看海报">海报</button>
-                <button className="btn subtle small-btn" title="按播出顺序查看">显示顺序</button>
-                {media.media_type === 'tv' && onCompare && (
-                  <button className="btn small-btn" onClick={() => onCompare(selected.external_id)}>比较</button>
+              {/* 操作按钮放在演员表之前：无论演员多少，永远在可视区内 */}
+              {media.media_type === 'tv' && onCompare && (
+                <div className="tmm-detail-actions">
+                  <button className="btn small-btn"
+                    onClick={() => onCompare(selected.external_id, compareCacheRef.current[String(selected.external_id)])}
+                    title={compareReady[selected.external_id] ? '剧集目录已预加载，点击立即打开' : '与本地剧集目录比较'}>比较</button>
+                </div>
+              )}
+              {/* 紧凑信息条：不再渲染整页演员表（几十行会把弹窗撑出屏幕），
+                  改为两三行内展示完关键信息，详情区高度固定，切换候选不跳屏 */}
+              <div className="tmm-meta-compact">
+                {!diff ? <span className="muted small">详情加载中…</span> : (
+                  <>
+                    {!!detail.rating && <span className="tmm-meta-chip">★ {detail.rating}</span>}
+                    {!!detail.runtime && <span className="tmm-meta-chip">{detail.runtime} 分钟</span>}
+                    {!!detail.release_date && <span className="tmm-meta-chip">{String(detail.release_date).slice(0, 10)}</span>}
+                    {!!detail.certification && <span className="tmm-meta-chip">{detail.certification}</span>}
+                    {metaGenres.map((g) => <span key={g} className="tmm-meta-chip soft">{g}</span>)}
+                    {!!(directors || creators) && (
+                      <span className="tmm-meta-line">{media.media_type === 'tv' ? '主创' : '导演'} {directors || creators}</span>
+                    )}
+                    {!!topCast && <span className="tmm-meta-line">主演 {topCast}</span>}
+                  </>
                 )}
               </div>
             </>
@@ -1507,16 +1991,22 @@ export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
       </div>
 
       <div className="tmm-fields">
-        <div className="diff-head">刮削以下内容</div>
+        <div className="tmm-fields-head">
+          <span className="diff-head">刮削以下内容</span>
+          {autoApply && <span className="pref-hint">已按设置自动套用</span>}
+        </div>
         <div className="tmm-tags">
-          {(diff?.fields || []).map((f) => (
-            <button key={f.key} type="button"
-              className={`tmm-tag${fieldSel[f.key] ? ' on' : ''}${f.locked ? ' locked' : ''}`}
-              title={`${f.label}：当前 ${f.current || '（空）'} → 新值 ${f.incoming || '（空）'}${f.locked ? '（已手动锁定）' : ''}`}
-              onClick={() => toggleField(f.key)}>
-              {f.label}{fieldSel[f.key] ? ' ×' : ''}
-            </button>
-          ))}
+          {(diff?.fields || []).map((f) => {
+            const shown = (v) => (f.key === 'rating' ? formatRating(v, '（空）') : (v || '（空）'))
+            return (
+              <button key={f.key} type="button"
+                className={`tmm-tag${fieldSel[f.key] ? ' on' : ''}${f.locked ? ' locked' : ''}`}
+                title={`${f.label}：当前 ${shown(f.current)} → 新值 ${shown(f.incoming)}${f.locked ? '（已手动锁定）' : ''}`}
+                onClick={() => toggleField(f.key)}>
+                {f.label}{fieldSel[f.key] ? ' ×' : ''}
+              </button>
+            )
+          })}
           {(diff?.images || []).map((img) => (
             <button key={img.key} type="button" className={`tmm-tag${imageSel[img.key] ? ' on' : ''}`}
               title={`图片：${img.label}`}
@@ -1533,22 +2023,33 @@ export function VideoScrapeModal({ media, onClose, onDone, onCompare }) {
             onChange={(e) => setWantImages(e.target.checked)} /> 下载勾选图片</label>
           <label className="muted small"><input type="checkbox" checked={wantNfo}
             onChange={(e) => setWantNfo(e.target.checked)} /> 生成 NFO</label>
+          <button type="button" className="btn subtle small-btn" title="把当前勾选保存为默认值" onClick={saveAsDefault}>存为默认</button>
         </div>
       </div>
 
       <div className="modal-actions">
         <button className="btn subtle" onClick={onClose}>取消</button>
-        <button className="btn" disabled={busy || !selected || (!Object.values(fieldSel).some(Boolean) && !Object.values(imageSel).some(Boolean))} onClick={doApply}>确定</button>
+        <button className="btn" title="选中后立即在后台刮削全部内容，进度见任务中心" disabled={!selected} onClick={doApply}>确定</button>
       </div>
     </Modal>
   )
 }
 
-// tMM 电视节目："将本地文件与可用剧集列表进行比较"
-export function TvCompareModal({ media, initialExternalId = '', onClose, onDone }) {
-  const [data, setData] = useState(null)
+// tMM 节目："将本地文件与可用剧集列表进行比较"
+export function TvCompareModal({ media, initialExternalId = '', initialData = null, onClose, onDone }) {
+  // 候选选中时已在后台预取比较数据；ID 一致时直接渲染，省掉打开窗口的等待。
+  const preloaded = initialData
+    && (!initialExternalId || String(initialData.external_id || '') === String(initialExternalId))
+    ? initialData : null
+  const [data, setData] = useState(preloaded)
   const [sortBy, setSortBy] = useState('air')  // air | file
-  const [checked, setChecked] = useState({})   // local_id -> bool
+  const [checked, setChecked] = useState(() => {
+    const init = {}
+    ;(preloaded?.rows || []).forEach((r) => {
+      if (r.local_id && (r.matched || r.local_only)) init[r.local_id] = true
+    })
+    return init
+  })
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
 
@@ -1567,7 +2068,7 @@ export function TvCompareModal({ media, initialExternalId = '', onClose, onDone 
     } catch (e) { setMsg(e.message) }
     finally { setBusy(false) }
   }
-  useEffect(() => { load() }, [])
+  useEffect(() => { if (!preloaded) load() }, [])  // 无预取结果时才发起请求
 
   const rows = React.useMemo(() => {
     const list = [...(data?.rows || [])]
@@ -1599,9 +2100,10 @@ export function TvCompareModal({ media, initialExternalId = '', onClose, onDone 
     setBusy(true); setMsg('')
     try {
       const res = await api.tvCompareApply({ media_id: media.id, mappings })
-      setMsg(`已更新 ${res.updated} 集`)
       await onDone?.()
-      setTimeout(() => onClose(), 600)
+      onClose?.()
+      notify(`已更新 ${res.updated} 集`)
+      return
     } catch (e) { setMsg(e.message) }
     finally { setBusy(false) }
   }
@@ -1615,10 +2117,11 @@ export function TvCompareModal({ media, initialExternalId = '', onClose, onDone 
       <div className="compare-head">
         <div className="compare-summary muted small">
           本地 {s.local || 0} 集 · 在线 {s.remote || 0} 集 · 已匹配 {s.matched || 0}
-          {s.local_only ? ` · 仅本地 ${s.local_only}` : ''}
-          {s.remote_only ? ` · 仅在线 ${s.remote_only}` : ''}
+          {s.remote_only ? ` · 本地缺失 ${s.remote_only} 集` : ''}
+          {s.local_only ? ` · 在线缺失 ${s.local_only} 集` : ''}
         </div>
         <div className="compare-controls">
+          <button className="btn subtle small-btn" title="重新读取在线剧集目录" onClick={load}>刷新</button>
           <button className="btn subtle small-btn" onClick={toggleAll}>
             {selectedCount ? `取消全选 (${selectedCount})` : '全选'}
           </button>
@@ -1638,7 +2141,8 @@ export function TvCompareModal({ media, initialExternalId = '', onClose, onDone 
           <tbody>
             {rows.map((r) => (
               <tr key={`${r.season}-${r.episode}`}
-                className={`${!r.local_id ? 'remote-only' : ''}${r.local_only ? 'local-only' : ''}`}>
+                className={`${!r.local_id ? 'remote-only' : ''}${r.local_only ? 'local-only' : ''}`}
+                title={!r.local_id ? '在线有这一集，但本地没有对应文件' : (r.local_only ? '本地有文件，但在线剧集目录中没有这一集' : undefined)}>
                 <td className="tmm-check-col">
                   {r.local_id && <input type="checkbox" checked={!!checked[r.local_id]}
                     onChange={() => toggleRow(r.local_id)} />}
@@ -1658,6 +2162,156 @@ export function TvCompareModal({ media, initialExternalId = '', onClose, onDone 
       <div className="modal-actions">
         <button className="btn subtle" onClick={onClose}>取消</button>
         <button className="btn" disabled={busy || !selectedCount} onClick={apply}>应用选中映射</button>
+      </div>
+    </Modal>
+  )
+}
+
+// 刮削完成后的 Emby 命名检查：列出目录/季目录/文件的当前名与目标名，确认后重命名。
+export const namingSummary = (info) => {
+  const c = info?.counts || {}
+  return [
+    c.folder ? `${c.folder} 个目录` : '',
+    c.season ? `${c.season} 个季目录` : '',
+    c.move ? (info?.media_type === 'movie'
+      ? `${c.move} 个文件需新建电影目录` : `${c.move} 个分集需归入季目录`) : '',
+    c.file ? `${c.file} 个文件` : '',
+    c.sidecar ? `${c.sidecar} 个附属文件需归位` : '',
+    c.stray ? `${c.stray} 个元数据错位` : '',
+    c.empty_dir ? `${c.empty_dir} 个空目录` : '',
+    c.junk ? `${c.junk} 个无效文件` : '',
+  ].filter(Boolean).join('、')
+}
+
+// 右下角提示：刮削完成后告诉用户命名可整理。需要用户确认，不会自动消失。
+export function NamingNotice({ info, onOpen, onClose }) {
+  const summary = namingSummary(info)
+  return (
+    <div className="naming-toast" role="status">
+      <div className="naming-toast-head">
+        <strong>命名待整理</strong>
+        <button className="icon-btn" onClick={onClose} title="关闭">×</button>
+      </div>
+      <p className="naming-toast-title">
+        {info?.title || '当前条目'}{info?.year ? ` (${info.year})` : ''}
+      </p>
+      <p className="naming-toast-meta">
+        {summary ? `${summary}，不符合 Emby 命名规则` : '目录结构不符合 Emby 命名规则'}
+      </p>
+      <div className="naming-toast-actions">
+        <button className="btn small-btn" onClick={onOpen}>查看并整理</button>
+        <button className="btn subtle small-btn" onClick={onClose}>忽略</button>
+      </div>
+      <p className="naming-toast-hint">需要你确认后才会改动文件</p>
+    </div>
+  )
+}
+
+export function VideoNamingModal({ info, onClose, onDone }) {
+  const items = info?.items || []
+  const [selected, setSelected] = useState(() =>
+    Object.fromEntries(items.map((i) => [i.current, true])))
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState('')
+  const [result, setResult] = useState(null)
+
+  const chosen = items.filter((i) => selected[i.current])
+  const allOn = items.length > 0 && chosen.length === items.length
+  const summary = namingSummary(info)
+  const isMovie = info?.media_type === 'movie'
+  const junkCount = chosen.filter((i) => i.kind === 'junk').length
+  const dirCount = chosen.filter((i) => i.kind === 'empty_dir').length
+
+  const apply = async () => {
+    if (!chosen.length) return
+    if (junkCount || dirCount) {
+      const parts = [
+        junkCount ? `${junkCount} 个无效文件` : '',
+        dirCount ? `${dirCount} 个空目录` : '',
+      ].filter(Boolean).join('、')
+      if (!window.confirm(`将删除 ${parts}（不可恢复），其余项按 Emby 规则整理。确定继续？`)) return
+    }
+    setBusy(true); setMsg('')
+    try {
+      const res = await api.videoNamingApply(info.media_id, chosen.map((i) => i.current))
+      if (res.ok && !(res.errors || []).length) {
+        // 成功就关窗，结果只留一条右下角提示，不再弹居中提示挡着界面
+        onDone?.(res)
+        onClose?.()
+        return
+      }
+      setResult(res)
+      setMsg(res.message || '重命名未完成')
+    } catch (e) { setMsg(e.message) }
+    finally { setBusy(false) }
+  }
+
+  return (
+    <Modal title="命名检查 · Emby 规则" onClose={onClose} className="naming-modal">
+      <div className="naming-head">
+        <strong>{info?.title || '当前条目'}{info?.year ? ` (${info.year})` : ''}</strong>
+        <span className="muted small">
+          {summary ? `${summary}，建议按 Emby 规则整理` : '命名已符合规则'}
+        </span>
+        <span className="naming-rule">
+          {info?.media_type === 'movie'
+            ? '规则：电影名 (年份) / 电影名 (年份).mkv'
+            : '规则：剧名 (年份) / Season 01 / 剧名 - S01E01 - 分集标题.mkv · 剧照同名 -thumb.jpg'}
+        </span>
+      </div>
+      {!!(info?.warnings || []).length && (
+        <ul className="naming-warn">{(info.warnings || []).map((w, i) => <li key={i}>{w}</li>)}</ul>
+      )}
+      {items.length > 0 && (
+        <>
+          <div className="naming-toolbar">
+            <label className="check-field">
+              <input type="checkbox" checked={allOn}
+                onChange={() => setSelected(Object.fromEntries(items.map((i) =>
+                  [i.current, !allOn])))} />
+              全选
+            </label>
+            <span className="muted small">已选 {chosen.length} / {items.length} 项</span>
+          </div>
+          <div className="naming-scroll">
+            <table className="naming-table">
+              <thead>
+                <tr><th /><th>项目</th><th>当前名称</th><th>目标名称</th><th>说明</th></tr>
+              </thead>
+              <tbody>
+                {items.map((item) => (
+                  <tr key={item.current}>
+                    <td><input type="checkbox" checked={!!selected[item.current]}
+                      onChange={() => setSelected((s) => ({ ...s, [item.current]: !s[item.current] }))} /></td>
+                    <td className="naming-kind">{
+                      item.kind === 'folder' ? '目录'
+                        : item.kind === 'new_folder' ? '新建目录'
+                          : item.kind === 'season' ? '季目录'
+                          : item.kind === 'move' ? (isMovie ? '移入目录' : '归入季')
+                            : item.kind === 'sidecar' ? '附属文件'
+                              : item.kind === 'stray' ? '错位元数据'
+                                : item.kind === 'empty_dir' ? '空目录'
+                                  : item.kind === 'junk' ? '无效文件' : item.label
+                    }</td>
+                    <td className="naming-name" title={item.current}>{item.current_name}</td>
+                    <td className="naming-name" title={item.target}>{item.target_name}</td>
+                    <td className="naming-reason">{item.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      {!!msg && <p className={`naming-msg${result && !result.ok ? ' bad' : ''}`}>{msg}</p>}
+      {!!(result?.errors || []).length && (
+        <ul className="error-list">{result.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
+      )}
+      <div className="modal-actions">
+        <button className="btn subtle" onClick={onClose}>{result ? '关闭' : '稍后再说'}</button>
+        <button className="btn" disabled={busy || !chosen.length} onClick={apply}>
+          执行整理{chosen.length ? `（${chosen.length}）` : ''}
+        </button>
       </div>
     </Modal>
   )

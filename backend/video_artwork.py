@@ -35,12 +35,16 @@ def _media_root(media_type, media_id):
     if media_type == "movie":
         root = sample.parent
     else:
-        # TV: step up only when the parent really is a season folder.
-        parent = sample.parent
-        is_season_dir = bool(re.match(
-            r"(?i)^(season\s*0?\d+|s\d{1,2}|specials|special|extras)$", parent.name
-        ))
-        root = parent.parent if is_season_dir else parent
+        # TV: step up past season folders *and* 网盘合集常见的按集数分区目录
+        # （Season 01 (0001-0061) / 普码 1123-1173 / 海贼王…( 1-1122 )），
+        # 否则海报会被写进季目录里，Emby 读不到。
+        from video_scanner import _dir_episode_info
+        root = sample.parent
+        for _ in range(3):
+            season_number, episode_range = _dir_episode_info(root.name)
+            if season_number is None and episode_range is None:
+                break
+            root = root.parent
     return root, sample
 
 
@@ -134,20 +138,79 @@ def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=
 
     # TV season posters + episode thumbs.
     if media_type == "tv" and sample:
+        # 分集剧照写到分集自己所在的目录（通常是 Season NN），
+        # 只把公共的季海报留在剧集根目录，避免剧照又被堆在根目录里。
+        # 命名按 Emby 文档：``{视频文件名}-thumb.jpg``，即与视频同名（含剧名与 SxxExx）。
+        episode_paths = {}
+        absolute = False
+        offsets = {}
+        with connect() as conn:
+            trow = conn.execute(
+                "SELECT episode_order FROM media_titles WHERE id=?", (media_id,)
+            ).fetchone()
+            absolute = bool(trow and (trow["episode_order"] or "") == "absolute")
+            for row in conn.execute(
+                "SELECT season_number, episode_number, path FROM tv_episodes WHERE title_id=?",
+                (media_id,),
+            ).fetchall():
+                if row["path"]:
+                    episode_paths[(int(row["season_number"]), int(row["episode_number"]))] = \
+                        Path(row["path"])
+            if absolute:
+                from video_write import _absolute_offsets
+                offsets = _absolute_offsets(detail)
+        from video_scanner import is_remote_path
+        from db import get_settings
+        thumb_limit = 0
+        if is_remote_path(root):
+            thumb_limit = int(get_settings().get("remote_thumb_limit") or 0)
+        pending_thumbs = []
         for season in detail.get("seasons") or []:
             num = season.get("season_number")
             if num is None:
                 continue
+            num = int(num)
+            # 绝对集号：TMDB 拆成多季，本地统一压在 Season 01，
+            # 只有第 1 季对应本地目录，其他季不写季海报。
+            local_season = 1 if absolute else num
+            if absolute and num not in offsets:
+                continue
+            local_eps = [k for k in episode_paths if k[0] == local_season]
+            if not local_eps:
+                continue
             sp = season.get("poster_path")
             if wanted("season") and sp:
-                # Match tinyMediaManager / Emby naming (dash, not dot).
-                fetch(sp, root / f"season{int(num):02d}-poster.jpg")
+                # Emby 文档：seasonXX-poster 放剧集根目录；特别篇写作 season-specials-poster
+                season_name = ("season-specials-poster.jpg" if num == 0
+                               else f"season{num:02d}-poster.jpg")
+                fetch(sp, root / season_name)
             if wanted("thumb"):
                 for ep in season.get("episodes") or []:
                     en = ep.get("episode_number")
                     still = ep.get("still_path")
-                    if en and still:
-                        fetch(still, root / f"S{int(num):02d}E{int(en):02d}-thumb.jpg")
+                    if not (en and still):
+                        continue
+                    key_ep = offsets[num] + int(en) if absolute else int(en)
+                    video = episode_paths.get((local_season, key_ep))
+                    if not video:
+                        # 没有对应的本地视频就不写剧照，避免在剧集根目录堆
+                        # 一堆 S00E01-thumb.jpg 这类无主图片
+                        continue
+                    pending_thumbs.append((still, video.parent / (video.stem + "-thumb.jpg")))
+
+        if pending_thumbs:
+            if thumb_limit:
+                pending_thumbs = [
+                    item for item in pending_thumbs if not item[1].exists()
+                ]
+                if len(pending_thumbs) > thumb_limit:
+                    # 跨季均匀抽样：让每个季/区段都有剧照，而不是只写前 N 集
+                    step = len(pending_thumbs) / thumb_limit
+                    pending_thumbs = [
+                        pending_thumbs[int(i * step)] for i in range(thumb_limit)
+                    ]
+            for still, dest in pending_thumbs:
+                fetch(still, dest)
 
     # People photos -> shared directory; record profile_path in credits (M2-3).
     credits = detail.get("credits") or {}

@@ -56,4 +56,29 @@ DEFAULT_SETTINGS = {
     "generate_nfo": "1",
     "overwrite_artwork": "0",
     "artwork_language": "zh-CN",
+    # 默认刮削内容：下次选中候选时自动套用，减少重复勾选
+    "video_scrape_auto_apply": "1",
+    # 默认全部勾选（所有字段 + 所有图片类型）
+    "video_scrape_content": (
+        "title,original_title,year,release_date,overview,tagline,rating,runtime,"
+        "genres,countries,languages,studios,networks,status,certification,"
+        "poster,fanart,banner,season,thumb"
+    ),
+    "video_download_images": "1",
+    "video_generate_nfo": "1",
+    "video_no_overwrite": "0",
+    # 刮削完成后自动按 Emby 规则整理文件名/目录（只改名归位，删除类仍需人工确认）
+    "auto_organize": "0",
+    # ---- 网盘 / 网络挂载源 ----
+    # 网盘（Quark/OpenList → FUSE/NFS）上每个文件都要走一次远端往返：
+    # 默认跳过 ffprobe，只按文件名判断分辨率/编码；需要精确码率时再打开。
+    "probe_remote": "0",
+    # 远端默认只读：只刮削元数据，不改名、不移动、不删除（远端重命名可能
+    # 触发网盘风控，且失败时容易留下半成品目录）。确认要整理时改为 1。
+    "allow_remote_write": "0",
+    # 远端一次性写 NFO 的上限：超过则只写剧集级 NFO，避免上千次小文件写入
+    "remote_nfo_limit": "200",
+    # 远端一次性写分集剧照的上限：超过则按季均匀抽样写入，避免刮削阻塞在
+    # 上千次图片下载/写入上（本地盘不受此限制）。
+    "remote_thumb_limit": "300",
 }

@@ -14,6 +14,9 @@ import video_providers as vp
 
 ARTICLES = re.compile(r"^(the|a|an)\s+", re.I)
 PUNCT = re.compile(r"[！？：；（）【】《》〈〉「」『』“”‘’，。、·\-—_\s]+")
+# 资源站常把发布组、语言、音轨、分辨率等标签塞进方括号；中英文/全角都要处理。
+BRACKET_TAG_RE = re.compile(r"[\[【［〔〖]([^\]】］〕〗]*)[\]】］〕〗]")
+BRACKET_CHARS_RE = re.compile(r"[\[\]【】［］〔〕〖〗]")
 
 
 def normalize_video_title(value):
@@ -46,23 +49,44 @@ def _similarity(a, b):
 
 
 def clean_search_title(value):
-    """Strip leftover technical/codec tokens from an M1-parsed title.
+    """Strip release tags / technical tokens before sending a title to TMDB.
 
-    Scanned titles sometimes keep fragments like ``示例 ( ) AAC`` or ``.1080p``.
-    Search queries must be clean or TMDB/mock matching degrades.
+    Scanned titles often keep fragments like ``[1080p]【国粤双语】示例 ( ) AAC``.
+    Bracketed blocks are release tags (group, language, codec, resolution...),
+    so they must never reach the search endpoint.  If a title is *entirely*
+    wrapped in brackets (e.g. ``【寄生虫】``), keep the inner text instead of
+    reducing the query to an empty string.
     """
     value = re.sub(r"[._]+", " ", value or "")
-    # Drop parenthesized years like "(2004)" / "（2008）" before other cleanup;
-    # otherwise strip() would remove only the closing paren and leave "(2004".
-    value = re.sub(r"[（(]\s*(19|20)\d{2}\s*[)）]", " ", value)
-    value = re.sub(r"[（(]\s*[)）]", " ", value)  # empty parentheses
+
+    def drop_years(text):
+        # Drop parenthesized years like "(2004)" / "（2008）" before other cleanup;
+        # otherwise strip() would remove only the closing paren and leave "(2004".
+        text = re.sub(r"[（(]\s*(19|20)\d{2}\s*[)）]", " ", text)
+        return re.sub(r"[（(]\s*[)）]", " ", text)  # empty parentheses
+
+    without_tags = BRACKET_TAG_RE.sub(" ", value)
+    if drop_years(without_tags).strip(" .-–—_"):
+        value = without_tags
+    else:
+        # 整个标题都在方括号里（如「【寄生虫】 (2007)」），保留方括号内的文字
+        inner = " ".join(m.group(1) for m in BRACKET_TAG_RE.finditer(value))
+        value = inner or without_tags
+    value = drop_years(value)
+    # 扫描入库时可能被截断成「片名 [ 2DTS HDMA」这类没有右括号的残标签，
+    # 从第一个左方括号起整段丢掉；如果标题本身就是从方括号开始，则取其后面文字。
+    if BRACKET_CHARS_RE.search(value):
+        head = re.split(r"[\[【［〔〖]", value, maxsplit=1)[0]
+        value = head if head.strip() else BRACKET_CHARS_RE.sub(" ", value)
     value = re.sub(r"[《》〈〉「」『』]", " ", value)
     for token in ("aac", "flac", "mp3", "ac3", "eac3", "dts", "dtshd", "truehd", "atmos", "ddp",
                   "2160p", "4k", "1080p", "720p", "480p", "hdr10", "hdr",
                   "x264", "x265", "h264", "h265", "hevc", "bluray", "bdrip",
                   "web-dl", "webdl", "webrip", "hdtv", "remux"):
         value = re.sub(r"\b" + re.escape(token) + r"\b", " ", value, flags=re.I)
-    value = re.sub(r"\s+", " ", value).strip(" -()（）")
+    # 残缺/未闭合的标签仍会留下括号字符，继续清掉，避免污染 query
+    value = BRACKET_CHARS_RE.sub(" ", value)
+    value = re.sub(r"\s+", " ", value).strip(" -–—_()（）")
     return value
 
 
@@ -208,8 +232,10 @@ def search_media(media_id, query=None, provider_name=None, limit=20):
     local["media_type"] = media.get("media_type")
     local["tmdb_language"] = settings.get("tmdb_language")
     if query:
-        local["query"] = query
-        local["clean_title"] = clean_search_title(query)
+        # 用户在弹窗里手改的搜索词也要先去标签，再送去 provider
+        cleaned = clean_search_title(query)
+        local["query"] = cleaned
+        local["clean_title"] = cleaned
 
     provider = vp.get_provider(provider_name, settings) if provider_name else provider_for_settings(settings)
     if not provider:
@@ -257,7 +283,7 @@ def media_detail_diff(media_id, provider_name, external_id):
         "release_date": "发行日期", "overview": "简介", "tagline": "副标题",
         "rating": "评分", "runtime": "片长", "genres": "类型",
         "countries": "国家/地区", "languages": "语言", "studios": "工作室",
-        "networks": "电视网", "status": "状态", "certification": "分级",
+        "networks": "播出网络", "status": "状态", "certification": "分级",
     }
     incoming = dict(detail or {})
     # Convert list fields to pipe-joined strings for display + storage.
@@ -393,20 +419,73 @@ def tv_compare(media_id, provider_name="tmdb", external_id=""):
     ext = external_id or media.get("tmdb_id") or ""
     detail = provider.detail(str(ext), "tv") if ext else {}
 
-    remote = {}
+    # 比较键统一用「本地坐标系」的 (季, 集)。
+    # 难点：TMDB 的海贼王本身用全剧绝对编号（S23E1178），本地文件整理后却是
+    # 官方季内编号（S23E23）；反过来也有本地按绝对集号存放的老剧集。
+    # 所以先把双方都归一到绝对集号，再折回本地坐标系，不依赖 episode_order 标记。
+    seasons = []
     for season in (detail or {}).get("seasons") or []:
         sn = season.get("season_number")
         if sn is None:
             continue
-        for ep in season.get("episodes") or []:
-            en = ep.get("episode_number")
-            if en is None:
-                continue
-            remote[(sn, en)] = ep
+        sn = int(sn)
+        # 第 0 季（Specials）不参与缺集检测：
+        # 特典/总集篇不是正片，本地通常不收集，若计入会产生大量伪「缺集」。
+        if sn == 0:
+            continue
+        eps = [e for e in (season.get("episodes") or [])
+               if e.get("episode_number") is not None]
+        seasons.append((sn, eps, season))
+
+    # 每季第一集的绝对集号（按 TMDB 每季集数累计）。
+    # 用「最大集号」而非 len(eps)：TMDB 单季详情偶发只返回部分剧集或空占位，
+    # 若用 len 会让后续季的起点偏移，导致季末若干集被误判缺失（如 R2 后 6 集）。
+    season_start = {}
+    running = 1
+    for sn, eps, season in sorted((s for s in seasons if s[0] > 0), key=lambda s: s[0]):
+        season_start[sn] = running
+        nums = [int(e["episode_number"]) for e in eps]
+        count = max(nums) if nums else int(season.get("episode_count") or 0)
+        running += count
+
+    # TMDB 是否本身就按全剧绝对编号（海贼王 S02 从 E62 开始）
+    tmdb_absolute = any(
+        sn > 1 and eps and min(int(e["episode_number"]) for e in eps) > 1
+        for sn, eps, _ in seasons
+    )
+    local_seasoned = any((r.get("season_number") or 0) > 1 for r in local_rows)
+
+    def abs_to_local(sn, abs_no):
+        """绝对集号折回本地 (季, 集)；本地是单季绝对编号时保持 (1, 绝对集号)。"""
+        if not local_seasoned:
+            return (1, abs_no)
+        for start_sn, start in sorted(season_start.items(),
+                                      key=lambda kv: kv[1], reverse=True):
+            if abs_no >= start:
+                return (start_sn, abs_no - start + 1)
+        return (1, abs_no)
+
+    remote = {}
+    for sn, eps, _ in seasons:
+        for ep in eps:
+            en = int(ep["episode_number"])
+            abs_no = en if tmdb_absolute else season_start.get(sn, 1) + en - 1
+            key = (sn, en) if local_seasoned and not tmdb_absolute else (
+                abs_to_local(sn, abs_no) if local_seasoned else (1, abs_no))
+            remote[key] = ep
 
     local = {}
     for row in local_rows:
-        key = (row.get("season_number") or 0, row.get("episode_number") or 0)
+        sn = row.get("season_number") or 0
+        en = row.get("episode_number") or 0
+        if sn == 0:
+            # 本地第 0 季（特典）同样排除，避免 local_only 计数虚高
+            continue
+        if local_seasoned:
+            key = (sn, en)
+        else:
+            # 本地单季且集号很大 → 绝对编号；普通剧单季就是 S01Exx
+            key = (1, en)
         local.setdefault(key, []).append(row)
 
     keys = sorted(set(remote) | set(local))
@@ -439,7 +518,7 @@ def tv_compare(media_id, provider_name="tmdb", external_id=""):
         "show_title": (detail or {}).get("title") or media.get("title") or "",
         "rows": rows,
         "stats": {
-            "local": len(local_rows),
+            "local": len(local),
             "remote": len(remote),
             "matched": sum(1 for x in rows if x["matched"]),
             "local_only": sum(1 for x in rows if x["local_only"]),

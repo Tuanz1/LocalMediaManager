@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS sources (
     min_size_mb REAL DEFAULT 0,
     exclude_patterns TEXT DEFAULT '',
     created_at TEXT NOT NULL,
-    last_scan_at TEXT
+    last_scan_at TEXT,
+    is_cloud INTEGER DEFAULT 0,
+    cloud_auto INTEGER DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS movie_franchises (
@@ -45,6 +47,11 @@ CREATE TABLE IF NOT EXISTS media_titles (
     tagline TEXT DEFAULT '',
     rating REAL DEFAULT 0,
     votes INTEGER DEFAULT 0,
+    -- 多渠道评分：IMDb / 烂番茄 / Metacritic；TMDB 复用 rating+votes
+    imdb_rating REAL DEFAULT 0,
+    imdb_votes INTEGER DEFAULT 0,
+    rotten_tomatoes INTEGER DEFAULT 0,
+    metacritic INTEGER DEFAULT 0,
     certification TEXT DEFAULT '',
     genres TEXT DEFAULT '',
     countries TEXT DEFAULT '',
@@ -71,6 +78,8 @@ CREATE TABLE IF NOT EXISTS media_titles (
     file_count INTEGER DEFAULT 0,
     episode_count INTEGER DEFAULT 0,
     season_count INTEGER DEFAULT 0,
+    -- '' 按季编号；'absolute' 全剧绝对集号（动画长篇/网盘按集数分区）
+    episode_order TEXT DEFAULT '',
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, media_key)
 );
@@ -94,6 +103,7 @@ CREATE TABLE IF NOT EXISTS movie_files (
     audio_channels TEXT DEFAULT '',
     frame_rate TEXT DEFAULT '',
     bitrate INTEGER DEFAULT 0,
+    bit_depth INTEGER DEFAULT 0,
     duration REAL DEFAULT 0,
     edition TEXT DEFAULT '',
     source_tag TEXT DEFAULT '',
@@ -149,6 +159,7 @@ CREATE TABLE IF NOT EXISTS tv_episodes (
     audio_channels TEXT DEFAULT '',
     frame_rate TEXT DEFAULT '',
     bitrate INTEGER DEFAULT 0,
+    bit_depth INTEGER DEFAULT 0,
     duration REAL DEFAULT 0,
     has_nfo INTEGER DEFAULT 0,
     has_subtitle INTEGER DEFAULT 0,
@@ -158,6 +169,21 @@ CREATE TABLE IF NOT EXISTS tv_episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_tv_episodes_title ON tv_episodes(title_id);
 CREATE INDEX IF NOT EXISTS idx_tv_episodes_season ON tv_episodes(season_id);
+
+-- 同一集存在多份文件时，落选副本记录在这里（文件不删除，仅供人工确认）
+CREATE TABLE IF NOT EXISTS duplicate_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER NOT NULL,
+    title_id INTEGER,
+    season_number INTEGER DEFAULT 1,
+    episode_number INTEGER DEFAULT 0,
+    path TEXT NOT NULL,
+    kept_path TEXT DEFAULT '',
+    size INTEGER DEFAULT 0,
+    resolution TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_duplicate_files_source ON duplicate_files(source_id);
 
 CREATE TABLE IF NOT EXISTS media_credits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -317,15 +343,35 @@ def init_db():
             conn.execute("ALTER TABLE sources ADD COLUMN min_size_mb REAL DEFAULT 0")
         if "exclude_patterns" not in scols:
             conn.execute("ALTER TABLE sources ADD COLUMN exclude_patterns TEXT DEFAULT ''")
+        # 云盘/网络挂载标记：is_cloud 由用户或自动识别确认，cloud_auto 表示是自动识别结果。
+        if "is_cloud" not in scols:
+            conn.execute("ALTER TABLE sources ADD COLUMN is_cloud INTEGER DEFAULT 0")
+        if "cloud_auto" not in scols:
+            conn.execute("ALTER TABLE sources ADD COLUMN cloud_auto INTEGER DEFAULT 0")
         # M2 影视刮削字段：旧库补齐，新库由 SCHEMA 直接创建。
         mcols = {row[1] for row in conn.execute("PRAGMA table_info(media_titles)").fetchall()}
         for col, ddl in (
             ("field_locks", "TEXT DEFAULT ''"),
             ("last_scrape_at", "TEXT DEFAULT ''"),
             ("scrape_provider", "TEXT DEFAULT ''"),
+            ("episode_order", "TEXT DEFAULT ''"),
+            # 多渠道评分（旧库补齐）
+            ("imdb_rating", "REAL DEFAULT 0"),
+            ("imdb_votes", "INTEGER DEFAULT 0"),
+            ("rotten_tomatoes", "INTEGER DEFAULT 0"),
+            ("metacritic", "INTEGER DEFAULT 0"),
         ):
             if col not in mcols:
                 conn.execute(f"ALTER TABLE media_titles ADD COLUMN {col} {ddl}")
+        # 演职员头像路径：旧库补齐，供详情页演员/导演/编剧头像列使用。
+        ccols = {row[1] for row in conn.execute("PRAGMA table_info(media_credits)").fetchall()}
+        if "profile_path" not in ccols:
+            conn.execute("ALTER TABLE media_credits ADD COLUMN profile_path TEXT DEFAULT ''")
+        # 视频位深：旧库补齐（扫描时由 ffprobe 或文件名推断写入）。
+        for table in ("movie_files", "tv_episodes"):
+            tcols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "bit_depth" not in tcols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN bit_depth INTEGER DEFAULT 0")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value)
@@ -334,6 +380,16 @@ def init_db():
         conn.execute(
             "UPDATE settings SET value=? WHERE key='organize_template' AND value=?",
             (DEFAULT_SETTINGS["organize_template"], "{album_artist}/{year} - {album}/{disc}-{track} {title}"),
+        )
+        # 迁移：旧默认刮削内容未包含横幅/季海报/分集剧照，升级为全部勾选。
+        conn.execute(
+            "UPDATE settings SET value=? WHERE key='video_scrape_content' AND value=?",
+            (
+                DEFAULT_SETTINGS["video_scrape_content"],
+                "title,original_title,year,release_date,overview,tagline,rating,runtime,"
+                "genres,countries,languages,studios,networks,status,certification,"
+                "poster,fanart",
+            ),
         )
 
 

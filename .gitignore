@@ -2,6 +2,11 @@
 node_modules/
 frontend/dist/
 frontend/.vite/
+release/
+backend/dist-sidecar/
+backend/build/
+electron/build/icon.svg.png
+electron/build/iconset/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -46,3 +51,9 @@ Thumbs.db
 # ---- 本地临时清单 / 备份 ----
 *-manifest.txt
 backups/
+
+# ---- 一次性整理任务产物 / 调试抓取记录（不入库） ----
+one_piece_*.json
+one_piece_*.jsonl
+organize-*/
+browse/

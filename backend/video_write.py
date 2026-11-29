@@ -10,7 +10,9 @@ import nfo as nfo_mod
 # Fields allowed to be written into media_titles by the scrape/apply layer.
 TITLE_FIELDS = (
     "title", "original_title", "sort_title", "year", "release_date", "overview",
-    "tagline", "rating", "votes", "certification", "genres", "countries",
+    "tagline", "rating", "votes", "imdb_rating", "imdb_votes",
+    "rotten_tomatoes", "metacritic",
+    "certification", "genres", "countries",
     "languages", "studios", "networks", "status", "runtime", "tmdb_id",
     "imdb_id", "tvdb_id", "collection_name", "franchise_id",
     "tmdb_collection_id", "franchise_order", "franchise_phase",
@@ -70,9 +72,42 @@ def _apply_collection(conn, media_id, detail):
     }
 
 
+def _absolute_offsets(detail):
+    """绝对集号映射：{季号: 偏移}，绝对集号 = 偏移 + 该季集号。
+
+    两种情况都要兼容：
+    * 每季从 E01 重新编号（多数剧集）→ 偏移是该季之前的集数累计；
+    * TMDB 本身就用全剧绝对编号（《海贼王》S02 直接从 E62 开始）→ 偏移为 0，
+      否则会二次累加，把第 62 集写成第 123 集。
+    """
+    seasons = sorted(
+        (s for s in (detail or {}).get("seasons") or []
+         if int(s.get("season_number") or 0) > 0),
+        key=lambda s: int(s["season_number"]),
+    )
+    already_absolute = False
+    for season in seasons:
+        numbers = [int(e.get("episode_number") or 0) for e in (season.get("episodes") or [])]
+        numbers = [n for n in numbers if n]
+        if int(season["season_number"]) > 1 and numbers and min(numbers) > 1:
+            already_absolute = True
+            break
+
+    offsets, running = {}, 0
+    for season in seasons:
+        number = int(season["season_number"])
+        offsets[number] = 0 if already_absolute else running
+        episodes = season.get("episodes") or []
+        running += len(episodes) or int(season.get("episode_count") or 0)
+    return offsets
+
+
 def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
     """Write season + episode fields for TV titles."""
     updated_seasons = updated_episodes = 0
+    row = conn.execute("SELECT episode_order FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    absolute = bool(row and (row["episode_order"] or "") == "absolute")
+    offsets = dict(_absolute_offsets(detail)) if absolute else {}
     for season in (detail or {}).get("seasons") or []:
         num = season.get("season_number")
         if num is None:
@@ -80,27 +115,33 @@ def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
         row = conn.execute(
             "SELECT * FROM tv_seasons WHERE title_id=? AND season_number=?", (media_id, num)
         ).fetchone()
-        if not row:
+        if row:
+            season_fields = {
+                "title": season.get("name") or "",
+                "overview": season.get("overview") or "",
+                "air_date": season.get("air_date") or "",
+            }
+            # Season-level locks stored as JSON in a dedicated key would need schema;
+            # for M2 we apply all season fields (episode titles are filename-derived).
+            conn.execute(
+                "UPDATE tv_seasons SET title=?,overview=?,air_date=?,scraped=1,updated_at=? WHERE id=?",
+                (season_fields["title"], season_fields["overview"], season_fields["air_date"], now(), row["id"]),
+            )
+            updated_seasons += 1
+        elif not absolute:
             continue
-        season_fields = {
-            "title": season.get("name") or "",
-            "overview": season.get("overview") or "",
-            "air_date": season.get("air_date") or "",
-        }
-        # Season-level locks stored as JSON in a dedicated key would need schema;
-        # for M2 we apply all season fields (episode titles are filename-derived).
-        conn.execute(
-            "UPDATE tv_seasons SET title=?,overview=?,air_date=?,scraped=1,updated_at=? WHERE id=?",
-            (season_fields["title"], season_fields["overview"], season_fields["air_date"], now(), row["id"]),
-        )
-        updated_seasons += 1
         for ep in season.get("episodes") or []:
             en = ep.get("episode_number")
             if not en:
                 continue
+            db_season, db_episode = int(num), int(en)
+            if absolute:
+                if int(num) not in offsets:
+                    continue  # 特别篇（第 0 季）不参与绝对编号换算
+                db_season, db_episode = 1, offsets[int(num)] + int(en)
             erow = conn.execute(
                 "SELECT id FROM tv_episodes WHERE title_id=? AND season_number=? AND episode_number=?",
-                (media_id, num, en),
+                (media_id, db_season, db_episode),
             ).fetchone()
             if not erow:
                 continue  # keep M1 filename-derived data for unmatched episodes
@@ -115,6 +156,16 @@ def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
             )
             updated_episodes += 1
     return updated_seasons, updated_episodes
+
+
+def _report_progress(options, done, message):
+    """Forward phase progress to the task queue when running as a task."""
+    callback = (options or {}).get("progress")
+    if callable(callback):
+        try:
+            callback(done=done, message=message)
+        except Exception:
+            pass  # progress reporting must never break a write
 
 
 def apply_scrape(media_id, incoming, detail=None, options=None):
@@ -133,6 +184,7 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
     settings = get_settings()
     # P0: mock provider returns fabricated sample metadata. Never let it touch
     # a real media library (DB fields, artwork or NFOs) without an explicit key.
+    _report_progress(options, 0, "正在准备写入…")
     provider_name = options.get("provider") or ""
     provider_obj = get_provider(provider_name, settings) if provider_name else None
     if provider_obj and getattr(provider_obj, "is_mock", False):
@@ -213,11 +265,13 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
         us = ue = 0
         if media_type == "tv" and detail:
             us, ue = _write_tv_details(conn, media_id, detail, locks, force, settings)
+    _report_progress(options, 1, "元数据已写入，正在写演职员…")
 
     # Write credits.
     credits_written = 0
     if detail and (detail.get("credits") or {}):
         credits_written = _write_credits(media_id, detail)
+    _report_progress(options, 2, f"已写入 {credits_written} 位演职员，正在处理图片…")
 
     # Artwork + NFO.
     art_result = {"written": [], "bytes": 0, "people": 0}
@@ -256,12 +310,18 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
                     f"UPDATE media_titles SET {cols} WHERE id=?",
                     tuple(cover_updates.values()) + (media_id,),
                 )
+    _report_progress(options, 3, "图片已处理，正在生成 NFO…")
     if want_nfo:
         meta = dict(media)
         meta.update(write_fields)
         nfo_written = nfo_mod.generate_nfo(
             media_id, media_type, meta, detail, manual=False, overwrite=overwrite
         )
+        # generate_nfo 默认保留已存在 NFO；只把新片名同步进它的 <title>，
+        # 让 Emby 扫描磁盘时读到刮削后的名称（其余字段不动）。
+        if write_fields.get("title"):
+            nfo_mod.sync_existing_nfo_title(media_id, media_type, write_fields["title"])
+    _report_progress(options, 4, "NFO 已写入，正在记录结果…")
 
     # Match log.
     with connect() as conn:
