@@ -469,6 +469,12 @@ def tv_compare(media_id, provider_name="tmdb", external_id=""):
     for sn, eps, _ in seasons:
         for ep in eps:
             en = int(ep["episode_number"])
+            # TMDB 偶发把 DVD 附赠/未播出的占位条目挂进正片季（如会长是女仆大人
+            # S01E27「Omakedayo」，Extra Episode on DVD，无播出日期）。这类条目
+            # 不参与缺集比较，否则永远显示为缺集。仅对 TMDB 源启用：其他源的
+            # air_date 可能整体缺失，不能按此过滤。
+            if provider.name == "tmdb" and not (ep.get("air_date") or "").strip():
+                continue
             abs_no = en if tmdb_absolute else season_start.get(sn, 1) + en - 1
             key = (sn, en) if local_seasoned and not tmdb_absolute else (
                 abs_to_local(sn, abs_no) if local_seasoned else (1, abs_no))

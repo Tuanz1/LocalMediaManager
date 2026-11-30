@@ -34,6 +34,10 @@ def summarize(compare, title=None):
             season_no = 0
         if season_no <= 0:  # 第 0 季特典不算缺集（双保险）
             continue
+        # TMDB 偶发把 DVD 附赠/未播出的占位条目挂进正片季（无播出日期），
+        # 不能算缺集；仅对 tmdb 源启用该过滤，其他源 air_date 可能整体缺失。
+        if (compare or {}).get("provider") == "tmdb" and not (row.get("air_date") or "").strip():
+            continue
         missing.append({
             "season": int(row.get("season") or 0),
             "episode": int(row.get("episode") or 0),
