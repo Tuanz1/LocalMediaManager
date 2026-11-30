@@ -2673,3 +2673,290 @@ export function VideoNamingModal({ info, onClose, onDone }) {
     </Modal>
   )
 }
+
+// ---------------------------------------------------------------- 下载目录整理器
+
+function ingestSize(bytes) {
+  const n = Number(bytes) || 0
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(0)} MB`
+  if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`
+  return `${n} B`
+}
+
+const INGEST_KIND_LABEL = { movie: '电影', tv: '节目', music: '音乐', unknown: '待确认' }
+const INGEST_STATUS_LABEL = {
+  pending: '待识别', identified: '已识别', confirmed: '已确认', moved: '已迁移',
+  skipped: '已跳过', incomplete: '下载未完成', failed: '失败',
+}
+
+export function IngestModal({ onClose, startTask }) {
+  const [data, setData] = useState(null)
+  const [selected, setSelected] = useState({})
+  const [busy, setBusy] = useState('')
+  const [msg, setMsg] = useState('')
+  const [showConfig, setShowConfig] = useState(false)
+  const [dirInput, setDirInput] = useState('')
+  const [cats, setCats] = useState({ movie: '电影', tv: '节目', music: '音乐' })
+  const pollRef = useRef(null)
+
+  const load = async () => {
+    try {
+      const res = await api.ingestItems()
+      setData(res)
+      setCats(res.config?.categories || cats)
+      // 默认为「已识别/待识别且有把握」的条目打勾，高置信批量通过
+      setSelected((prev) => {
+        if (Object.keys(prev).length) return prev
+        const next = {}
+        for (const item of res.items || []) {
+          if (['identified', 'confirmed'].includes(item.status)) next[item.id] = true
+          else if (item.status === 'pending' && item.confidence >= 0.7 && item.kind !== 'unknown') next[item.id] = true
+        }
+        return next
+      })
+    } catch (e) { setMsg(e.message) }
+  }
+
+  useEffect(() => { load(); return () => clearInterval(pollRef.current) }, [])
+
+  const pollUntilIdle = (label) => {
+    setBusy(label)
+    let ticks = 0
+    let lastFingerprint = ''
+    let stable = 0
+    clearInterval(pollRef.current)
+    pollRef.current = setInterval(async () => {
+      ticks += 1
+      try {
+        const res = await api.ingestItems()
+        setData(res)
+        const fingerprint = (res.items || [])
+          .map((i) => `${i.id}:${i.status}:${Math.round((i.confidence || 0) * 100)}:${i.target_name || ''}`)
+          .join('|')
+        stable = fingerprint === lastFingerprint ? stable + 1 : 0
+        lastFingerprint = fingerprint
+        if ((ticks > 2 && stable >= 2) || ticks > 40) {
+          clearInterval(pollRef.current)
+          setBusy('')
+          setMsg(`${label}完成`)
+        }
+      } catch (e) {
+        clearInterval(pollRef.current)
+        setBusy('')
+        setMsg(e.message)
+      }
+    }, 2000)
+  }
+
+  const runTask = async (fn, label, meta) => {
+    try {
+      const res = await fn()
+      if (res?.task_id) {
+        startTask?.(res.task_id, meta || null, label)
+        pollUntilIdle(label)
+      }
+    } catch (e) { setMsg(e.message) }
+  }
+
+  const saveConfig = async (nextDirs, nextCats) => {
+    try {
+      const res = await api.ingestSaveConfig({
+        dirs: nextDirs ?? data?.config?.dirs ?? [],
+        categories: nextCats || cats,
+      })
+      setData((d) => (d ? { ...d, config: res } : d))
+      setMsg('目录配置已保存')
+    } catch (e) { setMsg(e.message) }
+  }
+
+  const addDir = async () => {
+    const path = dirInput.trim()
+    if (!path) return
+    const dirs = [...(data?.config?.dirs || []), path]
+    setDirInput('')
+    await saveConfig(dirs)
+  }
+
+  const removeDir = async (dir) => {
+    const dirs = (data?.config?.dirs || []).filter((d) => d !== dir)
+    await saveConfig(dirs)
+  }
+
+  const pickDir = async () => {
+    try {
+      const res = await api.pickFolder('选择下载目录')
+      if (res?.path) setDirInput(res.path)
+    } catch (e) { setMsg(e.message) }
+  }
+
+  const items = data?.items || []
+  const chosenIds = items.filter((i) => selected[i.id]).map((i) => i.id)
+  const needsIdentify = items.some((i) => i.status === 'pending' && !i.candidates?.length)
+
+  const updateItem = async (id, body) => {
+    try {
+      await api.ingestUpdateItem(id, body)
+      setData((d) => ({
+        ...d,
+        items: (d.items || []).map((i) => (i.id === id ? { ...i, ...body, choice: body.choice || i.choice } : i)),
+      }))
+    } catch (e) { setMsg(e.message) }
+  }
+
+  const chooseCandidate = (item, cand) => {
+    const choice = item.kind === 'music'
+      ? { artist: cand.artist || '', album: cand.title || '', year: cand.year || '' }
+      : { title: cand.title, year: cand.year, external_id: cand.id, score: cand.score }
+    updateItem(item.id, { choice, status: 'confirmed', confidence: (cand.score || 0) / 100 })
+  }
+
+  const skip = async (ids) => {
+    try {
+      await api.ingestSkip(ids)
+      setMsg(`已跳过 ${ids.length} 项`)
+      load()
+    } catch (e) { setMsg(e.message) }
+  }
+
+  const groups = [
+    { kind: 'tv', title: '节目' },
+    { kind: 'movie', title: '电影' },
+    { kind: 'music', title: '音乐' },
+    { kind: 'unknown', title: '待确认' },
+  ].map((g) => ({ ...g, rows: items.filter((i) => i.kind === g.kind && i.status !== 'moved' && i.status !== 'skipped') }))
+    .filter((g) => g.rows.length)
+
+  return (
+    <Modal title="整理下载目录" onClose={onClose} wide>
+      <div className="ingest-head">
+        <div className="ingest-dirs">
+          {(data?.config?.dirs || []).map((dir) => (
+            <span key={dir} className={`ingest-dir-chip${(data?.config?.missing || []).includes(dir) ? ' bad' : ''}`}>
+              {dir}
+              <button className="icon-btn" title="移除" onClick={() => removeDir(dir)}>×</button>
+            </span>
+          ))}
+          {!(data?.config?.dirs || []).length && <span className="muted small">还没有配置下载目录</span>}
+        </div>
+        <div className="ingest-actions">
+          <button className="btn subtle small-btn" onClick={() => setShowConfig((v) => !v)}>
+            {showConfig ? '收起设置' : '目录设置'}
+          </button>
+          <button className="btn subtle small-btn" disabled={!!busy || !(data?.config?.dirs || []).length}
+            onClick={() => runTask(api.ingestScan, '扫描')}>扫描下载目录</button>
+          <button className="btn subtle small-btn" disabled={!!busy || !needsIdentify}
+            onClick={() => runTask(() => api.ingestIdentify([]), '识别')}>批量识别</button>
+          <button className="btn small-btn" disabled={!!busy || !chosenIds.length}
+            onClick={() => runTask(() => api.ingestApply(chosenIds), `迁移 ${chosenIds.length} 项`, { mediaId: null })}>
+            执行迁移{chosenIds.length ? `（${chosenIds.length}）` : ''}
+          </button>
+        </div>
+      </div>
+
+      {showConfig && (
+        <div className="ingest-config">
+          <div className="ingest-config-row">
+            <input className="input" placeholder="输入下载目录绝对路径，或点浏览选择" value={dirInput}
+              onChange={(e) => setDirInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') addDir() }} />
+            <button className="btn subtle small-btn" onClick={pickDir}>浏览…</button>
+            <button className="btn subtle small-btn" onClick={addDir}>添加</button>
+          </div>
+          <div className="ingest-config-row">
+            <label className="muted small">分类子目录名：</label>
+            {['movie', 'tv', 'music'].map((key) => (
+              <label key={key} className="check-field">
+                {INGEST_KIND_LABEL[key]}
+                <input className="input ingest-cat-input" value={cats[key] || ''}
+                  onChange={(e) => setCats((c) => ({ ...c, [key]: e.target.value }))}
+                  onBlur={() => saveConfig(undefined, cats)} />
+              </label>
+            ))}
+          </div>
+          <p className="muted small">整理后每个下载目录内会生成这三个子目录，内容按类型迁入；同名目标按内容合并（适合每季一个文件夹的剧）。</p>
+        </div>
+      )}
+
+      {!!msg && <p className="ingest-msg">{busy ? `${busy}中…` : msg}</p>}
+
+      <div className="ingest-list">
+        {!items.length && (
+          <p className="empty">还没有待整理的内容。配置下载目录后点「扫描下载目录」。</p>
+        )}
+        {groups.map((group) => (
+          <div key={group.kind} className="ingest-group">
+            <div className="ingest-group-head">
+              <strong>{group.title}</strong>
+              <span className="muted small">{group.rows.length} 项</span>
+            </div>
+            {group.rows.map((item) => {
+              const choice = item.choice || {}
+              return (
+                <div key={item.id} className={`ingest-row${item.status === 'incomplete' || item.status === 'failed' ? ' dim' : ''}`}>
+                  <input type="checkbox" checked={!!selected[item.id]} disabled={item.status === 'incomplete'}
+                    onChange={() => setSelected((s) => ({ ...s, [item.id]: !s[item.id] }))} />
+                  <div className="ingest-main">
+                    <div className="ingest-name-line">
+                      <span className="ingest-kind">{INGEST_KIND_LABEL[item.kind] || item.kind}</span>
+                      <span className="ingest-name" title={item.path}>{item.name}</span>
+                      <span className={`ingest-status s-${item.status}`}>{INGEST_STATUS_LABEL[item.status] || item.status}</span>
+                      {item.confidence > 0 && (
+                        <span className={`ingest-confidence${item.confidence >= 0.8 ? ' good' : item.confidence >= 0.5 ? ' mid' : ' bad'}`}>
+                          {Math.round(item.confidence * 100)}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="ingest-meta">
+                      {item.video_count ? `${item.video_count} 个视频` : ''}
+                      {item.audio_count ? `${item.video_count ? ' · ' : ''}${item.audio_count} 个音频` : ''}
+                      {item.file_count ? ` · 共 ${item.file_count} 个文件` : ''}
+                      {item.size ? ` · ${ingestSize(item.size)}` : ''}
+                      {item.reason ? ` · ${item.reason}` : ''}
+                      {item.error ? ` · ${item.error}` : ''}
+                    </div>
+                    {item.candidates?.length > 0 && (
+                      <div className="ingest-candidates">
+                        {item.candidates.slice(0, 4).map((cand) => {
+                          const active = item.kind === 'music'
+                            ? (choice.album === cand.title || (!choice.album && cand.id === 'tag'))
+                            : String(choice.external_id || '') === String(cand.id)
+                          return (
+                            <button key={`${cand.id}-${cand.title}`}
+                              className={`ingest-cand${active ? ' active' : ''}`}
+                              onClick={() => chooseCandidate(item, cand)}
+                              title={cand.reasons || ''}>
+                              {cand.title || cand.album || '未命名'}
+                              {cand.year ? ` · ${cand.year}` : ''}
+                              <small>{Math.round(cand.score || 0)}</small>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
+                  <div className="ingest-row-actions">
+                    <select className="input ingest-kind-select" value={item.kind}
+                      onChange={(e) => updateItem(item.id, { kind: e.target.value, status: 'pending' })}>
+                      <option value="movie">电影</option>
+                      <option value="tv">节目</option>
+                      <option value="music">音乐</option>
+                      <option value="unknown">待确认</option>
+                    </select>
+                    <button className="btn subtle small-btn" onClick={() => skip([item.id])}>跳过</button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ))}
+        {items.some((i) => ['moved', 'skipped'].includes(i.status)) && (
+          <p className="muted small">
+            已完成 {items.filter((i) => i.status === 'moved').length} 项迁移、
+            {items.filter((i) => i.status === 'skipped').length} 项跳过。
+          </p>
+        )}
+      </div>
+    </Modal>
+  )
+}

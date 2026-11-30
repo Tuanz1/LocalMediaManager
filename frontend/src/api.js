@@ -117,6 +117,16 @@ export const api = {
   deleteVideoDuplicates: (selections) => request('/api/duplicates/video/delete', {
     method: 'POST', body: { selections },
   }),
+  // ---- 下载目录整理器（Ingest）----
+  ingestItems: () => request('/api/ingest/items'),
+  ingestConfig: () => request('/api/ingest/config'),
+  ingestSaveConfig: (body) => request('/api/ingest/config', { method: 'POST', body }),
+  ingestScan: () => request('/api/ingest/scan', { method: 'POST', body: {} }),
+  ingestIdentify: (ids) => request('/api/ingest/identify', { method: 'POST', body: { ids: ids || [] } }),
+  ingestApply: (ids) => request('/api/ingest/apply', { method: 'POST', body: { ids: ids || [] } }),
+  ingestUpdateItem: (id, body) => request(`/api/ingest/items/${id}`, { method: 'POST', body }),
+  ingestSkip: (ids) => request('/api/ingest/skip', { method: 'POST', body: { ids } }),
+  ingestDeleteItem: (id) => request(`/api/ingest/items/${id}`, { method: 'DELETE' }),
 }
 
 // 影视重复删除的确认偏好与音乐删除分开，避免音乐端勾选后影视删除被跳过确认

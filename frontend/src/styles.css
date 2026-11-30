@@ -1574,3 +1574,47 @@ tbody tr[class*="row-status-"] { transition: background var(--dur-hover) var(--e
   .audit-numbers { margin-left: 0; width: 100%; }
   .audit-detail { padding-left: 12px; }
 }
+
+/* ---------------------------------------------------------------- 整理下载目录（Ingest） */
+.ingest-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 10px; }
+.ingest-dirs { display: flex; flex-wrap: wrap; gap: 6px; max-width: 52%; }
+.ingest-dir-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 8px;
+  background: var(--field-bg); border: 1px solid var(--glass-line); color: var(--muted); font-size: 12px;
+}
+.ingest-dir-chip.bad { border-color: var(--warn-line); color: var(--warn-ink); }
+.ingest-dir-chip .icon-btn { width: 16px; height: 16px; font-size: 12px; }
+.ingest-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.ingest-config { padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--glass-line); border-radius: 10px; background: var(--glass-soft); display: flex; flex-direction: column; gap: 8px; }
+.ingest-config-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ingest-config-row .input { flex: 1; min-width: 220px; }
+.ingest-cat-input { width: 90px; margin-left: 6px; }
+.ingest-msg { margin: 6px 0; color: var(--muted); font-size: 12px; }
+.ingest-list { max-height: 56vh; overflow: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 4px; }
+.ingest-group-head { display: flex; align-items: baseline; gap: 8px; padding: 4px 0 6px; border-bottom: 1px solid var(--glass-line); margin-bottom: 6px; }
+.ingest-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px 6px; border-radius: 8px; }
+.ingest-row:hover { background: var(--glass-soft); }
+.ingest-row.dim { opacity: .55; }
+.ingest-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.ingest-name-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ingest-kind { padding: 0 6px; border-radius: 6px; background: var(--badge-green-bg); color: var(--badge-green-ink); font-size: 11px; }
+.ingest-name { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 46%; }
+.ingest-status { font-size: 11px; color: var(--faint); }
+.ingest-status.s-identified, .ingest-status.s-confirmed { color: var(--blue); }
+.ingest-status.s-failed, .ingest-status.s-incomplete { color: var(--warn-ink); }
+.ingest-status.s-moved { color: var(--badge-green-ink); }
+.ingest-confidence { font-size: 11px; padding: 0 5px; border-radius: 5px; background: var(--field-bg); color: var(--muted); }
+.ingest-confidence.good { background: var(--badge-green-bg); color: var(--badge-green-ink); }
+.ingest-confidence.mid { background: var(--warn-bg); color: var(--warn-ink); }
+.ingest-confidence.bad { background: var(--warn-bg); color: var(--warn-ink); }
+.ingest-meta { font-size: 12px; color: var(--faint); }
+.ingest-candidates { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.ingest-cand {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 7px;
+  border: 1px solid var(--glass-line); background: var(--field-bg); color: var(--muted);
+  font-size: 12px; cursor: pointer;
+}
+.ingest-cand small { color: var(--faint); }
+.ingest-cand.active { border-color: var(--blue); color: var(--blue); background: var(--field-focus); }
+.ingest-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.ingest-kind-select { width: 84px; font-size: 12px; }

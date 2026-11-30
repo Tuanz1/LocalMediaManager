@@ -288,6 +288,34 @@ CREATE TABLE IF NOT EXISTS episode_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_episode_audit_missing ON episode_audit(missing_count DESC);
 
+-- 下载目录整理器：每个顶层条目（文件夹或单文件）一行，记录分类/识别/迁移状态。
+CREATE TABLE IF NOT EXISTS intake_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    download_dir TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    is_dir INTEGER NOT NULL DEFAULT 1,
+    kind TEXT NOT NULL DEFAULT 'unknown',
+    status TEXT NOT NULL DEFAULT 'pending',
+    title_guess TEXT NOT NULL DEFAULT '',
+    clean_title TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    season_count INTEGER NOT NULL DEFAULT 0,
+    file_count INTEGER NOT NULL DEFAULT 0,
+    video_count INTEGER NOT NULL DEFAULT 0,
+    audio_count INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0,
+    candidate_json TEXT NOT NULL DEFAULT '[]',
+    choice_json TEXT NOT NULL DEFAULT '{}',
+    target_name TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    mtime REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_intake_status ON intake_items(status, confidence);
+
 CREATE TABLE IF NOT EXISTS operations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER,

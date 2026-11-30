@@ -4,7 +4,7 @@ import {
   FIELD_LABELS, Modal, TaskPanel, BatchModal, ScrapeModal, OrganizeModal,
   SettingsModal, DeleteModal, DuplicateModal, MarkScrapedModal, VideoScrapeModal,
   TvCompareModal, VideoBatchModal, TvNodeDetail, formatRating, applyTheme,
-  VideoNamingModal, NamingNotice, VideoDuplicateModal, EpisodeAuditModal,
+  VideoNamingModal, NamingNotice, VideoDuplicateModal, EpisodeAuditModal, IngestModal,
 } from './components'
 import { Player, PlaylistModal } from './player'
 import { notify, notifyClear, subscribeNotify } from './notify'
@@ -951,6 +951,8 @@ function App() {
                   <>
                     <button className="btn subtle" onClick={() => loadTracks(1)}>刷新列表</button>
                     <button className="btn subtle" onClick={videoAuto} title="自动刮削全部未刮削的电影/剧集">整理全库</button>
+                    <button className="btn subtle" onClick={() => setModal('ingest')}
+                      title="扫描下载目录，自动分类为音乐/电影/节目并迁移到分类子目录">整理下载目录</button>
                     <button className="btn subtle" disabled={!detail} onClick={() => setModal('videoscrape')}>刮削此片</button>
                     <button className="btn subtle" disabled={!detail} title="检查目录与文件命名是否符合 Emby 规则"
                       onClick={() => detail && checkNaming(detail.id)}>检查命名</button>
@@ -1427,6 +1429,8 @@ function App() {
         onClose={() => setModal('')} onConfirm={deleteVideoDuplicates} />}
       {modal === 'episodeaudit' && <EpisodeAuditModal
         onClose={() => setModal('')} onStarted={startTask} />}
+      {modal === 'ingest' && <IngestModal
+        onClose={() => setModal('')} startTask={startTask} />}
       {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail}
         settings={settings} onStarted={(id) => { startTask(id, { mediaId: detail.id }); setToast('已开始刮削，进度见右下角') }}
         onPrefsSaved={(s) => setSettings(s)}

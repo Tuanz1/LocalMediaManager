@@ -1919,5 +1919,104 @@ def media_naming_organize(media_id: int):
         raise HTTPException(500, f"整理被系统拦截：{type(exc).__name__}")
 
 
+class IngestConfigIn(BaseModel):
+    dirs: list[str] | None = None
+    categories: dict[str, str] | None = None
+
+
+class IngestIdsIn(BaseModel):
+    ids: list[int] = []
+
+
+class IngestItemIn(BaseModel):
+    kind: str | None = None
+    status: str | None = None
+    title_guess: str | None = None
+    clean_title: str | None = None
+    year: str | None = None
+    choice: dict | None = None
+
+
+def _ingest_config_payload():
+    import ingest
+    config = ingest.get_config()
+    missing = [d for d in config["dirs"] if not Path(d).is_dir()]
+    return {**config, "missing": missing}
+
+
+@app.get("/api/ingest/config")
+def ingest_config():
+    return _ingest_config_payload()
+
+
+@app.post("/api/ingest/config")
+def ingest_save_config(body: IngestConfigIn):
+    import ingest
+    try:
+        ingest.save_config(body.dirs, body.categories)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return _ingest_config_payload()
+
+
+@app.get("/api/ingest/items")
+def ingest_items():
+    import ingest
+    payload = ingest.list_items()
+    payload["config"] = _ingest_config_payload()
+    return payload
+
+
+@app.post("/api/ingest/scan")
+def ingest_scan():
+    import ingest
+
+    def worker(report, cancelled):
+        result = ingest.scan_intake(report, cancelled)
+        return {"errors": [], "message": result["message"]}
+
+    return {"task_id": manager.run("ingest_scan", worker)}
+
+
+@app.post("/api/ingest/identify")
+def ingest_identify(body: IngestIdsIn = IngestIdsIn()):
+    import ingest
+
+    def worker(report, cancelled):
+        result = ingest.identify_intake(body.ids or None, report, cancelled)
+        return {"errors": [], "message": result["message"]}
+
+    return {"task_id": manager.run("ingest_identify", worker)}
+
+
+@app.post("/api/ingest/apply")
+def ingest_apply(body: IngestIdsIn = IngestIdsIn()):
+    import ingest
+
+    def worker(report, cancelled):
+        result = ingest.apply_intake(body.ids or None, report, cancelled)
+        return {"errors": result.get("errors") or [], "message": result["message"]}
+
+    return {"task_id": manager.run("ingest_apply", worker)}
+
+
+@app.post("/api/ingest/items/{item_id}")
+def ingest_update_item(item_id: int, body: IngestItemIn):
+    import ingest
+    return ingest.update_item(item_id, body.model_dump(exclude_none=True))
+
+
+@app.delete("/api/ingest/items/{item_id}")
+def ingest_delete_item(item_id: int):
+    import ingest
+    return ingest.delete_item(item_id)
+
+
+@app.post("/api/ingest/skip")
+def ingest_skip(body: IngestIdsIn):
+    import ingest
+    return ingest.skip_items(body.ids)
+
+
 if FRONTEND_DIST.is_dir():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST), html=True), name="frontend")
