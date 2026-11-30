@@ -314,7 +314,7 @@ def _is_junk_file(path: Path):
     return path.suffix.lower() in JUNK_SUFFIX
 
 
-def _plan_tv_cleanup(episodes, show_dir, claimed=None):
+def _plan_tv_cleanup(episodes, show_dir, claimed=None, merge_dirs=None):
     """找出剧集目录下可以清理的东西：错位元数据、垃圾文件、空目录、孤儿剧照。
 
     kind 含义：
@@ -322,6 +322,10 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None):
     - ``junk``：下载残留、系统缓存、无对应视频的图片等无效文件，可删除；
     - ``sidecar``：特别篇季图片命名不合规（``season00-poster`` → ``season-specials-poster``）；
     - ``empty_dir``：空目录（含归位/删除后变空的目录），可删除。
+
+    ``merge_dirs``：旧季目录 → 已存在的目标季目录。这些目录的内容将并入目标，
+    目录自身随后删除；其中未被分集/附属计划接管的残留文件（如 season.nfo）
+    在目标名空闲时跟随移动，撞名时作为冗余删除。
     """
     items = []
     if not show_dir:
@@ -331,6 +335,7 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None):
         return items
 
     claimed = {_norm(p) for p in (claimed or ())}
+    merge_map = {_norm(k): Path(v) for k, v in (merge_dirs or {}).items()}
     deleted_dirs = set()
 
     # 现有视频名与集号：用来判断某个剧照是否还有对应视频。
@@ -448,41 +453,67 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None):
                             or SPECIAL_DIR_RE.match(current.name))
         videos = [p for p in files if p.suffix.lower() in VIDEO_EXTENSIONS]
         remaining = 1 if videos else 0
-        for path in files:
-            if _is_junk_file(path):
-                items.append(junk_item(path, "系统缓存/下载残留，无用"))
-                continue
-            if orphan_image(path):
-                items.append(junk_item(path, "没有对应视频文件的剧照，Emby 无法关联"))
-                continue
-            dup = stale_duplicate(path)
-            if dup:
-                items.append(junk_item(
-                    path, f"分集目录里已有对应剧照（{dup.name}），此文件为重复残留"))
-                continue
-            if is_season_dir:
+
+        merge_target = None if current == root else merge_map.get(_norm(current))
+        if merge_target is not None:
+            # 旧季目录将并入已存在的标准季目录：分集与附属文件已由并入计划接管
+            # （在 claimed 里），这里只处理剩下的残留文件——目标名空闲就跟随
+            # 移动，撞名则作为冗余删除。全部处理完后旧目录变空、可删除。
+            for path in files:
+                if _norm(path) in claimed:
+                    continue
+                if _is_junk_file(path):
+                    items.append(junk_item(path, "系统缓存/下载残留，无用"))
+                    continue
+                tgt = merge_target / path.name
+                if tgt.exists():
+                    items.append(junk_item(
+                        path, f"并入「{merge_target.name}」时已有同名文件，此份冗余可删除"))
+                else:
+                    items.append({
+                        "kind": "sidecar", "label": "并入季目录",
+                        "current": str(path), "target": str(tgt),
+                        "current_name": path.name,
+                        "target_name": f"{merge_target.name}/{path.name}",
+                        "reason": f"目录「{current.name}」将并入「{merge_target.name}」，此文件跟随移动",
+                    })
+            remaining = 0  # 内容将被清空，旧目录随后可删除
+        else:
+            for path in files:
+                if _is_junk_file(path):
+                    items.append(junk_item(path, "系统缓存/下载残留，无用"))
+                    continue
+                if orphan_image(path):
+                    items.append(junk_item(path, "没有对应视频文件的剧照，Emby 无法关联"))
+                    continue
+                dup = stale_duplicate(path)
+                if dup:
+                    items.append(junk_item(
+                        path, f"分集目录里已有对应剧照（{dup.name}），此文件为重复残留"))
+                    continue
+                if is_season_dir:
+                    remaining += 1
+                    continue
+                if path.suffix.lower() == ".nfo" or TITLE_META_RE.match(path.name):
+                    if videos:
+                        # 有视频的目录里 season.nfo 属于该季，保持不动
+                        remaining += 1
+                        continue
+                    target = root / path.name
+                    if target.exists():
+                        remaining += 1
+                        continue
+                    items.append({
+                        "kind": "stray", "label": "错位元数据",
+                        "current": str(path), "target": str(target),
+                        "current_name": path.name, "target_name": f"根目录/{target.name}",
+                        "reason": "剧集元数据应放在剧集根目录（此目录没有视频文件）",
+                    })
+                    continue
+                if path.suffix.lower() in LOOSE_DOC_SUFFIX:
+                    items.append(junk_item(path, "无视频目录里的说明文件，无用"))
+                    continue
                 remaining += 1
-                continue
-            if path.suffix.lower() == ".nfo" or TITLE_META_RE.match(path.name):
-                if videos:
-                    # 有视频的目录里 season.nfo 属于该季，保持不动
-                    remaining += 1
-                    continue
-                target = root / path.name
-                if target.exists():
-                    remaining += 1
-                    continue
-                items.append({
-                    "kind": "stray", "label": "错位元数据",
-                    "current": str(path), "target": str(target),
-                    "current_name": path.name, "target_name": f"根目录/{target.name}",
-                    "reason": "剧集元数据应放在剧集根目录（此目录没有视频文件）",
-                })
-                continue
-            if path.suffix.lower() in LOOSE_DOC_SUFFIX:
-                items.append(junk_item(path, "无视频目录里的说明文件，无用"))
-                continue
-            remaining += 1
 
         subdirs = [current / name for name in dirnames
                    if not is_disc_extras_dir(name)
@@ -555,19 +586,25 @@ def _plan_tv(title, episodes):
         })
 
     season_targets = {}
+    merge_dirs = {}  # 旧季目录 → 已存在的目标季目录（不整目录改名，逐文件并入）
     for directory, season_number in season_dirs.items():
         target = folder_target / season_dir_name(season_number)
         season_targets[directory] = target
         if Path(directory).name != target.name:
-            items.append({
-                "kind": "season",
-                "label": "季目录",
-                "current": directory,
-                "target": str(target),
-                "current_name": Path(directory).name,
-                "target_name": target.name,
-                "reason": f"第 {season_number} 季目录应为「{target.name}」",
-            })
+            if Path(target).is_dir() and _norm(str(target)) != _norm(directory):
+                # 目标季目录已存在（如残留的「Season 1」+ 规范的「Season 01」并存）：
+                # 整目录改名必然撞名失败，改为把旧目录里的分集逐个并入、旧目录清空后删除。
+                merge_dirs[directory] = target
+            else:
+                items.append({
+                    "kind": "season",
+                    "label": "季目录",
+                    "current": directory,
+                    "target": str(target),
+                    "current_name": Path(directory).name,
+                    "target_name": target.name,
+                    "reason": f"第 {season_number} 季目录应为「{target.name}」",
+                })
 
     files = []
     for ep in episodes:
@@ -577,10 +614,11 @@ def _plan_tv(title, episodes):
         cur_dir = old.parent
 
         # 位置：已在季目录里的文件交给「季目录改名」负责；
+        # 目标季目录已存在（合并场景）时逐文件移入既有目录。
         # 散在多季剧集根目录的文件需要归入对应季目录。
         if str(cur_dir) in season_current_target:
             target_dir = Path(season_current_target[str(cur_dir)])
-            moved = False
+            moved = str(cur_dir) in merge_dirs
         elif split_seasons:
             target_dir = show_dir / season_dir_name(season)
             moved = _norm(target_dir) != _norm(cur_dir)
@@ -609,7 +647,9 @@ def _plan_tv(title, episodes):
             else:
                 reasons.append("文件名应为「剧名 - SxxExx - 分集标题」（不带年份）")
         if moved:
-            if len(seasons) > 1:
+            if str(cur_dir) in merge_dirs:
+                reasons.append(f"目录「{Path(cur_dir).name}」应并入已存在的「{target_dir.name}」")
+            elif len(seasons) > 1:
                 reasons.append(f"多季剧集需按季分目录，应归入「{season_dir_name(season)}」")
             else:
                 reasons.append(
@@ -630,10 +670,15 @@ def _plan_tv(title, episodes):
     # 附属文件（nfo/字幕/剧照）同样要跟随分集归位，否则季目录里只有视频
     sidecar_items = _plan_tv_sidecars(files, season_dirs, show_dir)
     items += sidecar_items
-    # 空目录 / 无效文件 / 放错层级的剧集元数据 / 没有视频的孤儿图片
+    # 空目录 / 无效文件 / 放错层级的剧集元数据 / 没有视频的孤儿图片。
+    # 已计划移动的分集（并入既有季目录等）也视为「会离开当前目录」，
+    # 让旧目录在全部内容处理完后能被识别为空目录删除。
+    claimed = [i["current"] for i in sidecar_items]
+    claimed += [f["path"] for f in files
+                if _norm(f["target_dir"]) != _norm(str(Path(f["path"]).parent))]
     if not blocked:
         items += _plan_tv_cleanup(
-            episodes, show_dir, claimed=[i["current"] for i in sidecar_items]
+            episodes, show_dir, claimed=claimed, merge_dirs=merge_dirs
         )
 
     unknown = sum(1 for f in files if f["unknown"])
@@ -1060,7 +1105,12 @@ def apply_media(media_id, selected=None):
             continue
         number = (plan["season_dirs"] or {}).get(str(src_dir))
         if number is not None:
-            season_targets.setdefault(str(src_dir), show_dir / season_dir_name(number))
+            target_dir = show_dir / season_dir_name(number)
+            # 目标季目录已存在（合并场景）：旧目录不能改名过去，分集由 move 项
+            # 直接并入既有目录，之后旧目录按空目录删除。
+            if target_dir.exists():
+                continue
+            season_targets.setdefault(str(src_dir), target_dir)
 
     # 冲突预检：目标已存在且不是同一文件 → 拒绝。
     # 例外：目标与源是同一份内容（如 hash 后缀副本 vs 干净名副本），
