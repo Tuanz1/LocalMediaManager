@@ -423,13 +423,13 @@ thead th.tree-cell { padding-left: 8px !important; }
 }
 .episode-path { color: var(--faint); font-size: 12px; max-width: 220px; }
 
-/* 缺集占位行：黄色箭头 + 黄色 E0X 徽标，明确区分于真实分集 */
+/* 缺集占位行：黄色 E0X 徽标；季有缺失时展开箭头变黄 */
 .tree-missing > td { color: var(--warn-ink); }
-.missing-arrow {
-  display: inline-block; margin-right: 4px; color: var(--warn-ink);
-  font-size: 11px; transform: rotate(90deg);
+.tree-toggle.tree-toggle-missing {
+  color: var(--warn-ink); border-color: var(--warn-line); background: var(--warn-bg);
 }
-.tree-season-cell > .missing-arrow { transform: none; }
+.tree-toggle.tree-toggle-missing:hover { color: var(--warn-ink); background: var(--warn-line); }
+.tree-toggle.tree-toggle-missing.open { transform: rotate(90deg); color: var(--warn-ink); }
 .episode-badge.episode-missing {
   background: var(--warn-bg); color: var(--warn-ink);
   border: 1px solid var(--warn-line);

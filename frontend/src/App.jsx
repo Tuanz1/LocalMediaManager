@@ -575,9 +575,12 @@ function App() {
         return
       }
       if (!actionable.length && cleanup.length) {
-        // 只有待清理项（如钢铁侠目录里的 .DS_Store）：提示明确是「待清理」，
-        // 不写「命名已符合」，并保留常驻提醒供用户进入目录整理确认删除。
-        if (!quiet) setToast(`命名合规，但有 ${cleanup.length} 项待清理（点击「检查命名」确认）`)
+        // 只有待清理项（如传颂之物根目录的孤儿剧照）：用户主动点击时必须打开
+        // 整理弹窗给出执行入口——此前只弹 toast 提示「点击检查命名确认」，形成死循环。
+        if (!quiet) {
+          setToast(`命名合规，但有 ${cleanup.length} 项待清理，请在弹窗中确认删除`)
+          setNamingPrompt(info)
+        }
         if (notify) setNamingNotice(info)
         return
       }
@@ -1076,8 +1079,7 @@ function App() {
                                 onClick={() => { if (!season.missing) openTvSeason(t.id, season) }} title={season.missing ? `本季缺失 ${season.missing_count || 0} 集` : '点击查看季信息'}>
                                 <td className="tree-cell" />
                                 <td className="title-cell tree-season-cell">
-                                  {season.missing && <span className="missing-arrow" title="缺失">▶</span>}
-                                  <button className={`tree-toggle${seasonOpen ? ' open' : ''}`} onClick={(e) => { e.stopPropagation(); toggleSeason(seasonKey) }} title={seasonOpen ? '收起本季分集' : '展开本季分集'}>▶</button>
+                                  <button className={`tree-toggle${season.missing || season.missing_count ? ' tree-toggle-missing' : ''}${seasonOpen ? ' open' : ''}`} onClick={(e) => { e.stopPropagation(); toggleSeason(seasonKey) }} title={season.missing ? `本季缺失 ${season.missing_count || 0} 集，点击展开缺失清单` : (season.missing_count ? `本季缺 ${season.missing_count} 集，点击展开` : (seasonOpen ? '收起本季分集' : '展开本季分集'))}>▶</button>
                                   {seasonLabel(season.season_number)}
                                 </td>
                                 <td>{String(season.air_date || '').slice(0, 4) || '-'}</td>
@@ -1089,7 +1091,7 @@ function App() {
                                   key={ep.id ?? `missing-${season.season_number}-${ep.episode_number}`}
                                   onClick={() => { if (!ep.missing) openTvEpisode(t.id, season.id, ep.id) }}
                                   title={ep.missing ? '本地缺失此集' : '点击查看分集信息'}>
-                                  <td className="tree-cell">{ep.missing && <span className="missing-arrow" title="缺失">▶</span>}</td>
+                                  <td className="tree-cell" />
                                   <td className="title-cell tree-episode-cell">
                                     <span className={`episode-badge${ep.missing ? ' episode-missing' : ''}`}>{ep.episode_number ? `E${String(ep.episode_number).padStart(2, '0')}` : 'E??'}</span>
                                     {ep.title || (ep.episode_number ? `第 ${ep.episode_number} 集` : episodeFileName(ep.rel_path))}
