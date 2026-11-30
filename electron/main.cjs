@@ -18,6 +18,11 @@ let win = null
 let sidecar = null
 let sidecarPort = 0
 let quitting = false
+let restartTimer = null
+let restarts = 0
+const MAX_RESTARTS = 3
+const RESTART_BASE_DELAY_MS = 600
+const STABLE_WINDOW_MS = 30000
 
 // ---- 端口：让系统挑一个空闲端口 ----
 function pickFreePort() {
@@ -78,20 +83,68 @@ function resolveSidecar(port) {
 
 function startSidecar(port) {
   const { cmd, args, cwd, env } = resolveSidecar(port)
-  sidecar = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+  sidecar = child
   const tag = `[sidecar]`
-  sidecar.stdout.on('data', (d) => process.stdout.write(`${tag} ${d}`))
-  sidecar.stderr.on('data', (d) => process.stderr.write(`${tag} ${d}`))
-  sidecar.on('exit', (code) => {
+  child.stdout.on('data', (d) => process.stdout.write(`${tag} ${d}`))
+  child.stderr.on('data', (d) => process.stderr.write(`${tag} ${d}`))
+  child.on('exit', (code, signal) => {
+    // 旧进程迟到退出时不要把它当成当前 sidecar 的崩溃。
+    if (sidecar !== child || quitting) return
     sidecar = null
-    if (!quitting) {
-      dialog.showErrorBox(APP_NAME, `后端服务意外退出（code=${code}），应用即将关闭。`)
-      app.quit()
-    }
+    handleSidecarExit(code, signal)
   })
+  return child
+}
+
+function clearRestartTimer() {
+  if (restartTimer) {
+    clearTimeout(restartTimer)
+    restartTimer = null
+  }
+}
+
+// sidecar 意外退出：有界自动重启 + 退避；连续稳定一段时间后才清零计数。
+function handleSidecarExit(code, signal) {
+  if (quitting) return
+  if (restarts >= MAX_RESTARTS) {
+    dialog.showErrorBox(
+      APP_NAME,
+      `后端服务连续退出 ${restarts} 次（code=${code || signal}），已停止自动重启。请重新启动应用。`
+    )
+    app.quit()
+    return
+  }
+  restarts += 1
+  const delay = RESTART_BASE_DELAY_MS * restarts
+  console.warn(`[sidecar] unexpected exit code=${code} signal=${signal || '-'}; restart ${restarts}/${MAX_RESTARTS} in ${delay}ms`)
+  clearRestartTimer()
+  restartTimer = setTimeout(async () => {
+    restartTimer = null
+    if (quitting) return
+    try {
+      startSidecar(sidecarPort)
+      const ok = await ensureHealthy(sidecarPort, 20000)
+      if (!ok) throw new Error('自动重启后健康检查失败')
+      if (win && !win.isDestroyed()) win.loadURL(`http://127.0.0.1:${sidecarPort}/`)
+      // 稳定运行一段时间才视为恢复，避免崩溃循环把计数反复清零。
+      setTimeout(() => {
+        if (sidecar && !quitting) {
+          restarts = 0
+          console.info('[sidecar] stable after restart; counter reset')
+        }
+      }, STABLE_WINDOW_MS)
+    } catch (err) {
+      if (!quitting) {
+        dialog.showErrorBox(APP_NAME, `后端服务自动重启失败：${err.message}`)
+        app.quit()
+      }
+    }
+  }, delay)
 }
 
 function stopSidecar() {
+  clearRestartTimer()
   if (!sidecar) return
   const p = sidecar
   sidecar = null
@@ -101,24 +154,26 @@ function stopSidecar() {
 }
 
 // ---- 健康检查：直到 /api/settings 返回 200 才开窗 ----
-function waitHealthy(port, timeoutMs = 30000) {
-  const started = Date.now()
-  return new Promise((resolve, reject) => {
-    const tick = () => {
-      const req = http.get({ host: '127.0.0.1', port, path: '/api/settings', timeout: 1500 }, (res) => {
-        res.resume()
-        if (res.statusCode === 200) return resolve()
-        retry()
-      })
-      req.on('error', retry)
-      req.on('timeout', () => { req.destroy(); retry() })
-    }
-    const retry = () => {
-      if (Date.now() - started > timeoutMs) return reject(new Error('sidecar 启动超时'))
-      setTimeout(tick, 300)
-    }
-    tick()
+function pingHealthy(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/api/settings', timeout: 1500 }, (res) => {
+      res.resume()
+      resolve(res.statusCode === 200)
+    })
+    req.on('error', () => resolve(false))
+    req.on('timeout', () => { req.destroy(); resolve(false) })
   })
+}
+
+// 崩溃重启期间 sidecar 会短暂为空，此时继续轮询而不是立刻判失败。
+async function ensureHealthy(port, timeoutMs = 30000) {
+  const started = Date.now()
+  while (!quitting && Date.now() - started <= timeoutMs) {
+    if (await pingHealthy(port)) return true
+    if (!sidecar && !restartTimer) return false
+    await new Promise((r) => setTimeout(r, 300))
+  }
+  return false
 }
 
 // ---- 原生菜单：macOS 惯例 ----
@@ -223,7 +278,7 @@ app.whenReady().then(async () => {
     }
     sidecarPort = await pickFreePort()
     startSidecar(sidecarPort)
-    await waitHealthy(sidecarPort)
+    if (!(await ensureHealthy(sidecarPort))) throw new Error('sidecar 启动超时')
     buildMenu()
     createWindow()
   } catch (err) {

@@ -1511,3 +1511,49 @@ tbody tr[class*="row-status-"] { transition: background var(--dur-hover) var(--e
   .vdup-metrics { gap: 3px 8px; }
   .vdup-groups { max-height: 46vh; }
 }
+
+/* ============================================================
+   P2-1 全库缺集总览
+   ============================================================ */
+.audit-task {
+  margin-bottom: 10px; padding: 8px 10px;
+  border: 1px solid var(--glass-line); border-radius: 10px; background: var(--glass-soft);
+}
+.audit-list {
+  max-height: min(52vh, 460px); overflow-y: auto;
+  border: 1px solid var(--glass-line); border-radius: 12px;
+}
+.audit-show { border-bottom: 1px solid rgba(120, 130, 160, .10); }
+.audit-show:last-child { border-bottom: none; }
+.audit-head {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 10px 12px; background: transparent; border: 0; cursor: pointer;
+  color: var(--text); text-align: left; font: inherit;
+}
+.audit-head:hover { background: var(--glass-soft); }
+.audit-head strong { font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audit-badge {
+  flex: none; font-size: 11px; padding: 2px 8px; border-radius: 999px;
+  color: var(--success-ink); border: 1px solid rgba(126, 224, 168, .45); background: var(--badge-green-bg);
+}
+.audit-badge.warn {
+  color: #b26b00; border-color: rgba(255, 183, 77, .5); background: rgba(255, 183, 77, .14);
+}
+.audit-numbers { margin-left: auto; white-space: nowrap; }
+.audit-caret { color: var(--muted); flex: none; }
+.audit-detail {
+  padding: 0 12px 10px 70px; display: flex; flex-direction: column; gap: 6px;
+  font-size: 11px; color: var(--muted);
+}
+.audit-episodes { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.audit-ep {
+  padding: 2px 7px; border-radius: 6px; background: var(--soft-white);
+  border: 1px solid var(--glass-line); color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .audit-head { flex-wrap: wrap; }
+  .audit-head strong { max-width: 100%; white-space: normal; }
+  .audit-numbers { margin-left: 0; width: 100%; }
+  .audit-detail { padding-left: 12px; }
+}

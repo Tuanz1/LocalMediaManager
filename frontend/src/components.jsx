@@ -784,6 +784,109 @@ export function VideoDuplicateModal({ mediaType, onClose, onConfirm }) {
   )
 }
 
+// P2-1：全库缺集总览。只读最近一次检测快照；任务顶部复用 TaskPanel 显示进度。
+export function EpisodeAuditModal({ onClose, onStarted }) {
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [taskId, setTaskId] = useState(null)
+  const [expanded, setExpanded] = useState({})
+
+  const load = async () => {
+    setLoading(true); setError('')
+    try { setData(await api.episodeAudit()) }
+    catch (e) { setError(e.message) }
+    finally { setLoading(false) }
+  }
+  useEffect(() => { load() }, [])
+
+  const start = async () => {
+    try {
+      const res = await api.runEpisodeAudit()
+      setTaskId(res.task_id)
+      onStarted?.(res.task_id, null, '缺集检测')
+    } catch (e) { setError(e.message) }
+  }
+
+  const items = [...(data?.items || [])].sort((a, b) =>
+    (Number(b.missing_count) || 0) - (Number(a.missing_count) || 0) ||
+    String(a.title || '').localeCompare(String(b.title || ''))
+  )
+
+  return (
+    <Modal title="全库缺集总览" onClose={onClose} wide>
+      {error && <p className="error">{error}</p>}
+      {taskId && (
+        <div className="audit-task">
+          <TaskPanel taskId={taskId} onDone={async () => { await load(); setTaskId(null) }} />
+        </div>
+      )}
+      {loading && !data ? <p className="muted">正在读取最近一次检测结果…</p> : (
+        <>
+          <div className="dup-toolbar">
+            <div className="muted small">
+              按剧集聚合本地文件与 TMDB 剧集表；第 0 季（特典）不参与检测。离线时展示上次成功结果，不会清空。
+            </div>
+            <div className="dup-summary">
+              <span>
+                {data?.checked_at
+                  ? <>检测于 <strong>{data.checked_at}</strong> · {data.shows || 0} 部 · 共缺 <strong>{data.missing_total || 0}</strong> 集</>
+                  : <>尚无检测记录</>}
+              </span>
+              <button className="btn subtle small-btn" disabled={!!taskId} onClick={start}>
+                {taskId ? '检测中…' : '重新检测全库'}
+              </button>
+            </div>
+          </div>
+          {!items.length ? (
+            <p className="muted">还没有检测记录。点「重新检测全库」生成一次快照。</p>
+          ) : (
+            <div className="audit-list">
+              {items.map((item) => {
+                const open = !!expanded[item.title_id]
+                const missing = item.missing || []
+                return (
+                  <div key={item.title_id} className={`audit-show${item.missing_count ? ' has-missing' : ''}`}>
+                    <button className="audit-head" onClick={() => setExpanded((s) => ({ ...s, [item.title_id]: !open }))}>
+                      <span className={`audit-badge${item.missing_count ? ' warn' : ''}`}>
+                        {item.error ? '检测失败' : (item.missing_count ? `缺 ${item.missing_count} 集` : '已齐全')}
+                      </span>
+                      <strong>{item.title || '未命名剧集'}</strong>
+                      <span className="muted small">{item.year}</span>
+                      <span className="muted small audit-numbers">
+                        本地 {item.local_total || 0} / 远端 {item.remote_total || 0} · 本地多出 {item.local_only || 0}
+                      </span>
+                      <span className="audit-caret">{open ? '▾' : '▸'}</span>
+                    </button>
+                    {open && (
+                      <div className="audit-detail">
+                        {item.error && <p className="error">{item.error}（保留上次成功结果）</p>}
+                        {!missing.length && !item.error && <p className="muted small">没有缺失的正片集数。</p>}
+                        {!!missing.length && (
+                          <div className="audit-episodes">
+                            {missing.map((ep) => (
+                              <span key={`${ep.season}-${ep.episode}`} className="audit-ep">
+                                S{String(ep.season).padStart(2, '0')}E{String(ep.episode).padStart(2, '0')}
+                                {ep.title ? ` · ${ep.title}` : ''}
+                                {ep.air_date ? ` (${ep.air_date})` : ''}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="muted small">检测时间 {item.checked_at || '—'} · 来源 {item.provider || 'tmdb'}</div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </Modal>
+  )
+}
+
 const SCRAPE_DIFF_FIELDS = [
   ['title', '标题'], ['artist', '艺术家'], ['album', '专辑'],
   ['album_artist', '专辑艺术家'], ['year', '年份'], ['track', '曲目号'], ['disc', '碟号'],

@@ -1222,6 +1222,24 @@ def video_auto_scrape(body: VideoAutoIn = VideoAutoIn()):
     return {"task_id": task_id}
 
 
+@app.get("/api/video/episode-audit")
+@app.get("/api/tv/episode-audit")
+def episode_audit_latest():
+    """P2-1：全库缺集总览（最近一次快照，离线时仍可查看）。"""
+    import video_audit
+    return video_audit.latest()
+
+
+@app.post("/api/video/episode-audit")
+def episode_audit_run():
+    """启动全库缺集检测后台任务；TMDB 并发限制在 video_audit.MAX_WORKERS。"""
+    import video_audit
+    return {"task_id": manager.run(
+        "episode_audit",
+        lambda report, cancelled: video_audit.audit_tv_episodes(report, cancelled),
+    )}
+
+
 @app.get("/api/video/technical/coverage")
 def video_technical_coverage():
     """技术字段覆盖率：ffprobe 可用性 + 8 个技术列填充情况 + 完整文件数。"""

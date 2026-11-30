@@ -270,6 +270,24 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished_at TEXT
 );
 
+-- P2-1 全库缺集总览：只存最近一次检测结果；失败时保留上次成功快照。
+CREATE TABLE IF NOT EXISTS episode_audit (
+    title_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    year TEXT NOT NULL DEFAULT '',
+    tmdb_id TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL DEFAULT 'tmdb',
+    remote_total INTEGER DEFAULT 0,
+    local_total INTEGER DEFAULT 0,
+    matched INTEGER DEFAULT 0,
+    local_only INTEGER DEFAULT 0,
+    missing_count INTEGER DEFAULT 0,
+    missing_json TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_episode_audit_missing ON episode_audit(missing_count DESC);
+
 CREATE TABLE IF NOT EXISTS operations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id INTEGER,

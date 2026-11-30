@@ -1,7 +1,13 @@
 """影视重复检测的分组/评分/防误删回归用例。"""
+import sys
+from pathlib import Path
+
 import pytest
 
-import video_duplicates as vd
+BACKEND = Path(__file__).resolve().parents[1] / "backend"
+sys.path.insert(0, str(BACKEND))
+
+import video_duplicates as vd  # noqa: E402
 
 
 def test_norm_title_strips_tags_season_and_year():

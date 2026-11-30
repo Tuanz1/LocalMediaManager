@@ -4,7 +4,7 @@ import {
   FIELD_LABELS, Modal, TaskPanel, BatchModal, ScrapeModal, OrganizeModal,
   SettingsModal, DeleteModal, DuplicateModal, MarkScrapedModal, VideoScrapeModal,
   TvCompareModal, VideoBatchModal, TvNodeDetail, formatRating, applyTheme,
-  VideoNamingModal, NamingNotice, VideoDuplicateModal,
+  VideoNamingModal, NamingNotice, VideoDuplicateModal, EpisodeAuditModal,
 } from './components'
 import { Player, PlaylistModal } from './player'
 import { notify, notifyClear, subscribeNotify } from './notify'
@@ -943,6 +943,8 @@ function App() {
                     <button className="btn subtle" onClick={() => setModal('videoduplicates')}
                       title="检测重复电影/节目，对比清晰度与集数后选择保留项">重复检测</button>
                     {mediaTab === 'tv' && <>
+                      <button className="btn subtle" onClick={() => setModal('episodeaudit')}
+                        title="全库缺集总览：与 TMDB 剧集表比对，列出缺失的正片集数">缺集总览</button>
                       <button className="btn subtle" onClick={regroupTv} title="按剧集目录重新聚合季与分集">重新归类</button>
                       <button className="btn subtle" onClick={expandAllTv}>展开全部</button>
                       <button className="btn subtle" onClick={collapseAllTv}>收起全部</button>
@@ -1406,6 +1408,8 @@ function App() {
       {modal === 'videoBatch' && <VideoBatchModal ids={selectedIds} onClose={() => setModal('')} onDone={afterTask} />}
       {modal === 'videoduplicates' && <VideoDuplicateModal mediaType={mediaTab}
         onClose={() => setModal('')} onConfirm={deleteVideoDuplicates} />}
+      {modal === 'episodeaudit' && <EpisodeAuditModal
+        onClose={() => setModal('')} onStarted={startTask} />}
       {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail}
         settings={settings} onStarted={(id) => { startTask(id, { mediaId: detail.id }); setToast('已开始刮削，进度见右下角') }}
         onPrefsSaved={(s) => setSettings(s)}
