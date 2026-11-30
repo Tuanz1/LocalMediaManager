@@ -462,10 +462,17 @@ function App() {
     const canAutoCompare = track.media_type === 'tv' && track.tmdb_id
       && (forceCompare || Number(track.episode_count || 0) <= 400)
     if (canAutoCompare) {
-      api.tvCompare({ media_id: id }).then((data) => {
+      // 手动点「检查缺集」时先增量重扫本剧目录：补录的季/集还没被后台扫盘收录，
+      // 直接比较会把新集误报为缺集。refresh 只在主动刷新时开启。
+      api.tvCompare({ media_id: id, refresh: forceCompare }).then((data) => {
         if (reqId !== detailReqRef.current) return
         const remoteSeasons = new Set((data.rows || []).map((r) => Number(r.season)).filter((n) => n > 0))
         setDetailStatus((s) => ({ ...s, compare: { ...(data.stats || {}), remoteSeasons: remoteSeasons.size } }))
+        // 重扫后本地集数变了：就地刷新详情与剧集树，避免列表显示旧集数。
+        if (forceCompare && data.refreshed?.added) {
+          setTvTrees((prev) => { const next = { ...prev }; delete next[id]; return next })
+          openTrack(id)
+        }
       }).catch(() => {
         if (reqId === detailReqRef.current) setDetailStatus((s) => ({ ...s, compare: null }))
       })
@@ -558,16 +565,20 @@ function App() {
     if (!mediaId) return
     try {
       const info = await api.videoNaming(mediaId)
-      // junk/empty_dir 是待确认删除，不是「命名不合规」；只统计真正会改名的项。
+      // junk/empty_dir 是待确认删除项，也属于「检查未通过」：后端 ok=false 时
+      // 不能再提示「命名已符合」。改名项与清理项分开统计，但都算需要处理。
       const actionable = (info.items || []).filter((i) => !['junk', 'empty_dir'].includes(i.kind))
-      if (info.ok || !actionable.length) {
-        if (!quiet) {
-          const junkCount = (info.items || []).length - actionable.length
-          setToast(junkCount
-            ? `命名已符合 Emby 规则，另有 ${junkCount} 项待清理（可在目录整理中确认）`
-            : '命名已符合 Emby 规则')
-        }
+      const cleanup = (info.items || []).filter((i) => ['junk', 'empty_dir'].includes(i.kind))
+      if (!actionable.length && !cleanup.length) {
+        if (!quiet) setToast('命名已符合 Emby 规则')
         if (notify) setNamingNotice(null)
+        return
+      }
+      if (!actionable.length && cleanup.length) {
+        // 只有待清理项（如钢铁侠目录里的 .DS_Store）：提示明确是「待清理」，
+        // 不写「命名已符合」，并保留常驻提醒供用户进入目录整理确认删除。
+        if (!quiet) setToast(`命名合规，但有 ${cleanup.length} 项待清理（点击「检查命名」确认）`)
+        if (notify) setNamingNotice(info)
         return
       }
       if (notify) {
@@ -1060,31 +1071,35 @@ function App() {
                           const seasonKey = `${t.id}:${season.id}`
                           const seasonOpen = !!expandedSeasons[seasonKey]
                           return (
-                            <React.Fragment key={season.id}>
-                              <tr className={`tree-season${tvStack[tvStack.length - 1]?.type === 'season' && tvStack[tvStack.length - 1]?.id === season.id ? ' active' : ''}`}
-                                onClick={() => openTvSeason(t.id, season)} title="点击查看季信息">
+                            <React.Fragment key={season.id ?? `missing-${season.season_number}`}>
+                              <tr className={`tree-season${season.missing ? ' tree-missing' : ''}${tvStack[tvStack.length - 1]?.type === 'season' && tvStack[tvStack.length - 1]?.id === season.id ? ' active' : ''}`}
+                                onClick={() => { if (!season.missing) openTvSeason(t.id, season) }} title={season.missing ? `本季缺失 ${season.missing_count || 0} 集` : '点击查看季信息'}>
                                 <td className="tree-cell" />
                                 <td className="title-cell tree-season-cell">
+                                  {season.missing && <span className="missing-arrow" title="缺失">▶</span>}
                                   <button className={`tree-toggle${seasonOpen ? ' open' : ''}`} onClick={(e) => { e.stopPropagation(); toggleSeason(seasonKey) }} title={seasonOpen ? '收起本季分集' : '展开本季分集'}>▶</button>
                                   {seasonLabel(season.season_number)}
                                 </td>
                                 <td>{String(season.air_date || '').slice(0, 4) || '-'}</td>
-                                <td>{season.episode_count || 0} 集</td>
+                                <td>{season.episode_count || 0} 集{season.missing_count ? <span className="missing-count"> · 缺 {season.missing_count}</span> : null}</td>
                                 <td colSpan="3" />
                               </tr>
                               {seasonOpen && (season.episodes || []).map((ep) => (
-                                <tr className={`tree-episode${tvStack[tvStack.length - 1]?.type === 'episode' && tvStack[tvStack.length - 1]?.id === ep.id ? ' active' : ''}`}
-                                  key={ep.id} onClick={() => openTvEpisode(t.id, season.id, ep.id)} title="点击查看分集信息">
-                                  <td className="tree-cell" />
+                                <tr className={`tree-episode${ep.missing ? ' tree-missing' : ''}${tvStack[tvStack.length - 1]?.type === 'episode' && tvStack[tvStack.length - 1]?.id === ep.id ? ' active' : ''}`}
+                                  key={ep.id ?? `missing-${season.season_number}-${ep.episode_number}`}
+                                  onClick={() => { if (!ep.missing) openTvEpisode(t.id, season.id, ep.id) }}
+                                  title={ep.missing ? '本地缺失此集' : '点击查看分集信息'}>
+                                  <td className="tree-cell">{ep.missing && <span className="missing-arrow" title="缺失">▶</span>}</td>
                                   <td className="title-cell tree-episode-cell">
-                                    <span className="episode-badge">{ep.episode_number ? `E${String(ep.episode_number).padStart(2, '0')}` : 'E??'}</span>
+                                    <span className={`episode-badge${ep.missing ? ' episode-missing' : ''}`}>{ep.episode_number ? `E${String(ep.episode_number).padStart(2, '0')}` : 'E??'}</span>
                                     {ep.title || (ep.episode_number ? `第 ${ep.episode_number} 集` : episodeFileName(ep.rel_path))}
+                                    {ep.missing && <span className="missing-tag">缺失</span>}
                                   </td>
                                   <td>-</td>
                                   <td>{`S${String(ep.season_number || 0).padStart(2, '0')}E${ep.episode_number ? String(ep.episode_number).padStart(2, '0') : '??'}`}</td>
                                   <td>{ep.resolution || '-'}</td>
                                   <td>{ep.format || '-'}</td>
-                                  <td className="episode-path">{ep.rel_path}</td>
+                                  <td className="episode-path">{ep.rel_path || (ep.missing ? '—' : '')}</td>
                                 </tr>
                               ))}
                             </React.Fragment>
@@ -1388,7 +1403,7 @@ function App() {
                 {videoDirty ? <>
                   <button className="btn" onClick={saveVideoDetail}>保存修改</button>
                   <button className="btn subtle" onClick={() => setForm({ ...detail })}>撤销修改</button>
-                </> : <span className="muted small">修改上方输入框后显示「保存修改」</span>}
+                </> : null}
               </div>
             </>
           )}

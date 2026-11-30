@@ -564,6 +564,7 @@ def tv_episodes(season_id: int):
 
 @app.get("/api/tv/shows/{show_id}/tree")
 def tv_tree(show_id: int):
+    import json
     with connect() as conn:
         seasons = [row_to_dict(r) for r in conn.execute(
             "SELECT ts.*, (SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=ts.id) AS episode_count "
@@ -575,6 +576,49 @@ def tv_tree(show_id: int):
                 "resolution, format, codec, duration, scraped, has_nfo, has_subtitle "
                 "FROM tv_episodes WHERE season_id=? ORDER BY episode_number, id", (season["id"],)
             ).fetchall()]
+        # 把最近一次缺集检测的缺失集作为占位行并入树，让缺集在树形结构里可见。
+        # 数据源为 episode_audit 快照（全库缺集检测写入），无网络开销。
+        audit = conn.execute(
+            "SELECT missing_json FROM episode_audit WHERE title_id=?", (show_id,)
+        ).fetchone()
+    if audit:
+        try:
+            missing = json.loads(audit["missing_json"] or "[]")
+        except (ValueError, TypeError):
+            missing = []
+        by_season = {}
+        for m in missing:
+            try:
+                sn, en = int(m.get("season") or 0), int(m.get("episode") or 0)
+            except (ValueError, TypeError):
+                continue
+            if sn <= 0 or en <= 0:
+                continue
+            by_season.setdefault(sn, []).append({
+                "id": None, "title_id": show_id, "season_id": None,
+                "season_number": sn, "episode_number": en,
+                "title": m.get("title") or f"第 {en} 集",
+                "rel_path": "", "resolution": "", "format": "", "codec": "",
+                "duration": 0, "scraped": 0, "has_nfo": 0, "has_subtitle": 0,
+                "missing": True,
+            })
+        season_map = {int(s["season_number"]): s for s in seasons}
+        for sn, episodes in by_season.items():
+            if sn in season_map:
+                season = season_map[sn]
+                existing = {(e.get("season_number"), e.get("episode_number")) for e in season["episodes"]}
+                for ep in episodes:
+                    if (sn, ep["episode_number"]) not in existing:
+                        season["episodes"].append(ep)
+                season["episodes"].sort(key=lambda e: (e.get("episode_number") or 0))
+                season["missing_count"] = len([e for e in season["episodes"] if e.get("missing")])
+            else:
+                seasons.append({
+                    "id": None, "title_id": show_id, "season_number": sn,
+                    "season": sn, "episode_count": 0, "missing": True,
+                    "missing_count": len(episodes), "episodes": sorted(episodes, key=lambda e: e["episode_number"]),
+                })
+        seasons.sort(key=lambda s: (int(s.get("season_number") or 0), s.get("id") or 0))
     return seasons
 
 
@@ -953,6 +997,7 @@ class TvCompareIn(BaseModel):
     media_id: int
     provider: str = "tmdb"
     external_id: str = ""
+    refresh: bool = False
 
 
 class TvCompareApplyIn(BaseModel):
@@ -1105,9 +1150,21 @@ def tv_compare(body: TvCompareIn):
     """Compare local episode files against the provider's episode list."""
     try:
         import video_scrape
-        return video_scrape.tv_compare(
+        # 刷新比较时先增量重扫该剧目录：扫盘非实时，补录的某一季若还没入库，
+        # 比较会误报为缺集。refresh 只在用户主动刷新/首次打开时触发，范围限本剧。
+        refreshed = None
+        if body.refresh:
+            try:
+                from video_scanner import refresh_title_episodes
+                refreshed = refresh_title_episodes(body.media_id)
+            except Exception:
+                refreshed = None  # 重扫失败不阻断比较，仍用现有索引
+        result = video_scrape.tv_compare(
             body.media_id, body.provider or "tmdb", body.external_id
         )
+        if refreshed is not None:
+            result["refreshed"] = refreshed
+        return result
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     except RuntimeError as exc:

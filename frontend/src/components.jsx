@@ -2409,7 +2409,7 @@ export function TvCompareModal({ media, initialExternalId = '', initialData = nu
     setBusy(true); setMsg('')
     try {
       const res = await api.tvCompare({
-        media_id: media.id, provider: 'tmdb', external_id: initialExternalId || '',
+        media_id: media.id, provider: 'tmdb', external_id: initialExternalId || '', refresh: true,
       })
       setData(res)
       const init = {}
@@ -2538,17 +2538,22 @@ export const namingSummary = (info) => {
 // 右下角提示：刮削完成后告诉用户命名可整理。需要用户确认，不会自动消失。
 export function NamingNotice({ info, onOpen, onClose }) {
   const summary = namingSummary(info)
+  const c = info?.counts || {}
+  const cleanupOnly = !c.folder && !c.season && !c.move && !c.file && !c.sidecar && !c.stray
+    && (c.junk || c.empty_dir)
   return (
     <div className="naming-toast" role="status">
       <div className="naming-toast-head">
-        <strong>命名待整理</strong>
+        <strong>{cleanupOnly ? '目录待清理' : '命名待整理'}</strong>
         <button className="icon-btn" onClick={onClose} title="关闭">×</button>
       </div>
       <p className="naming-toast-title">
         {info?.title || '当前条目'}{info?.year ? ` (${info.year})` : ''}
       </p>
       <p className="naming-toast-meta">
-        {summary ? `${summary}，不符合 Emby 命名规则` : '目录结构不符合 Emby 命名规则'}
+        {summary
+          ? `${summary}${cleanupOnly ? '，待确认清理' : '，不符合 Emby 命名规则'}`
+          : (cleanupOnly ? '存在待清理文件' : '目录结构不符合 Emby 命名规则')}
       </p>
       <div className="naming-toast-actions">
         <button className="btn small-btn" onClick={onOpen}>查看并整理</button>

@@ -264,13 +264,27 @@ def sync_existing_nfo_title(media_id, media_type, title_value):
         return []
     candidates = []
     if media_type == "movie":
+        # tinyMediaManager 常见两种命名都要覆盖：
+        #   片名.nfo（with_suffix）与 片名.mkv.nfo（full name）。
+        # 只同步其中一种会让 Emby 优先读到另一种里的旧片名（如《明日边缘》
+        # 的 <title>Kaminfeuer 4K</title> 残留在 片名.nfo，与《我不是药神》同源）。
         candidates.append(root / "movie.nfo")
         if sample:
-            candidate = Path(sample).with_suffix(".nfo")
-            if candidate.parent == root:
-                candidates.insert(0, candidate)
+            sample_path = Path(sample)
+            for candidate in (sample_path.with_suffix(".nfo"),
+                              sample_path.parent / f"{sample_path.name}.nfo"):
+                if candidate.parent == root:
+                    candidates.insert(0, candidate)
     else:
         candidates.append(root / "tvshow.nfo")
+    # 去重并保持顺序，避免同一文件被写两次
+    seen_candidates, unique = set(), []
+    for c in candidates:
+        key = str(c)
+        if key not in seen_candidates:
+            seen_candidates.add(key)
+            unique.append(c)
+    candidates = unique
     updated = []
     for path in candidates:
         if not path.is_file():

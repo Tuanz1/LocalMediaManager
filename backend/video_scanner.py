@@ -1372,3 +1372,147 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
         "duplicates": len(tv_duplicates), "remote_fs": remote_fs,
         "probe": probe_enabled,
     }
+
+
+def refresh_title_episodes(title_id):
+    """增量重扫单个剧集的目录，把补录/新增的分集同步进库，再返回统计。
+
+    扫盘不是实时的：用户往剧集目录补录某一季后，DB 里还是旧的集清单，
+    剧集比较会把这些新集误报为「远端有、本地缺」。这个函数只扫描该剧目录，
+    把新增文件解析入库、移除已不存在的文件记录，并把改动范围严格限制在
+    本 title 内（不触碰同数据源下的其他剧集），供比较前调用。
+
+    Returns: {"added": n, "updated": n, "removed": n, "total": n, "show_dir": str}
+    """
+    with connect() as conn:
+        title = conn.execute(
+            "SELECT mt.*, s.path AS source_path FROM media_titles mt "
+            "JOIN sources s ON s.id=mt.source_id WHERE mt.id=? AND mt.media_type='tv'",
+            (title_id,),
+        ).fetchone()
+        if not title:
+            return {"added": 0, "updated": 0, "removed": 0, "total": 0,
+                    "show_dir": "", "error": "剧集不存在"}
+        source_path = Path(title["source_path"])
+        existing = [dict(r) for r in conn.execute(
+            "SELECT id,path,mtime,size,title_id,season_number,episode_number,title,scraped "
+            "FROM tv_episodes WHERE title_id=?", (title_id,)
+        )]
+        source_id = title["source_id"]
+
+    # 剧集根目录：用 artwork 的上溯逻辑跳过季目录与集数分区目录，
+    # 否则只有一个季时公共父目录会停在 Season 01，补录的新季就扫不到。
+    try:
+        from video_artwork import _media_root
+        show_dir, _ = _media_root("tv", title_id)
+    except Exception:
+        show_dir = None
+    show_dir = Path(show_dir) if show_dir else None
+    if not show_dir or not show_dir.is_dir():
+        return {"added": 0, "updated": 0, "removed": 0, "total": 0,
+                "show_dir": "", "error": "剧集目录不存在，跳过重扫"}
+
+    settings = get_settings()
+    excludes = [x.strip().lower() for x in
+                (settings.get("exclude_patterns") or "").split(",") if x.strip()]
+    min_size = float(settings.get("min_size_mb") or 0) * 1024 * 1024
+    remote_fs = remote_fs_type(source_path)
+    probe_enabled = not (remote_fs and str(settings.get("probe_remote") or "0") != "1")
+
+    files, stats = _walk_video_files(show_dir, excludes, min_size, "tv")
+    by_path = {r["path"]: r for r in existing}
+    dir_cache, seen = {}, set()
+    added = updated = removed = 0
+
+    # 先解析该目录下所有剧集文件（目录名优先），供绝对集号/补号使用
+    tv_meta = {}
+    for path in files:
+        try:
+            rel = str(path.relative_to(source_path))
+        except ValueError:
+            continue
+        info = parse_tv_path(rel)
+        info["_stat"] = stats.get(str(path))
+        tv_meta[str(path)] = info
+
+    for index, path in enumerate(files, 1):
+        path_str = str(path)
+        seen.add(path_str)
+        try:
+            stat = stats.get(path_str) or path.stat()
+            old = by_path.get(path_str)
+            if old and abs(old["mtime"] - stat.st_mtime) < 0.001 and old["size"] == stat.st_size:
+                continue  # 未变动
+            parsed = parse_video_name(path.name)
+            probe = probe_video(path) if probe_enabled else {}
+            tech = _technical(parsed, probe, path, stat)
+            rel_path = str(path.relative_to(source_path))
+            tv_info = tv_meta.get(path_str) or parse_tv_path(rel_path, parsed)
+            nfo_stems, has_movie_nfo, dir_has_subtitle = _dir_artifacts(path.parent, dir_cache)
+            has_nfo = 1 if (path.stem.lower() in nfo_stems or has_movie_nfo) else 0
+            has_subtitle = 1 if dir_has_subtitle else 0
+            season_number = tv_info["season"]
+            episode_number = tv_info["episode"]
+            episode_title = tv_info["episode_title"]
+            if old and old.get("scraped") and old.get("title"):
+                episode_title = old["title"]  # 已刮削标题不被文件名覆盖
+            with connect() as conn:
+                season_row = conn.execute(
+                    "SELECT id FROM tv_seasons WHERE title_id=? AND season_number=?",
+                    (title_id, season_number),
+                ).fetchone()
+                if season_row:
+                    season_id = season_row["id"]
+                else:
+                    season_id = conn.execute(
+                        "INSERT INTO tv_seasons(title_id,season_number,updated_at) VALUES(?,?,?)",
+                        (title_id, season_number, now()),
+                    ).lastrowid
+                values = (
+                    title_id, season_id, source_id, season_number, episode_number,
+                    episode_title, path_str, rel_path, tech["mtime"], tech["size"],
+                    tech["format"], tech["resolution"], tech["codec"], tech["hdr"],
+                    tech["audio_codec"], tech["audio_channels"], tech["frame_rate"],
+                    tech["bitrate"], tech["bit_depth"], tech["duration"], has_nfo,
+                    has_subtitle, 0, now(),
+                )
+                if old:
+                    conn.execute(
+                        "UPDATE tv_episodes SET title_id=?,season_id=?,season_number=?,episode_number=?,"
+                        "title=?,rel_path=?,mtime=?,size=?,format=?,resolution=?,codec=?,hdr=?,"
+                        "audio_codec=?,audio_channels=?,frame_rate=?,bitrate=?,bit_depth=?,duration=?,"
+                        "has_nfo=?,has_subtitle=?,scraped=?,updated_at=? WHERE id=?",
+                        values + (old["id"],),
+                    )
+                    updated += 1
+                else:
+                    conn.execute(
+                        "INSERT INTO tv_episodes(title_id,season_id,source_id,season_number,episode_number,"
+                        "title,path,rel_path,mtime,size,format,resolution,codec,hdr,audio_codec,"
+                        "audio_channels,frame_rate,bitrate,bit_depth,duration,has_nfo,has_subtitle,"
+                        "scraped,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        values,
+                    )
+                    added += 1
+        except Exception:
+            continue
+
+    # 只清理本 title 下已不存在于磁盘的分集，不影响同数据源其他剧集
+    with connect() as conn:
+        stale = [r["id"] for r in existing if r["path"] and r["path"] not in seen]
+        if stale:
+            conn.executemany("DELETE FROM tv_episodes WHERE id=?", [(i,) for i in stale])
+            removed = len(stale)
+        conn.execute(
+            "UPDATE tv_seasons SET episode_count=(SELECT COUNT(*) FROM tv_episodes WHERE season_id=tv_seasons.id) "
+            "WHERE title_id=?", (title_id,)
+        )
+        conn.execute("DELETE FROM tv_seasons WHERE title_id=? AND episode_count=0", (title_id,))
+        conn.execute(
+            "UPDATE media_titles SET season_count=(SELECT COUNT(*) FROM tv_seasons WHERE title_id=media_titles.id AND season_number>0), "
+            "episode_count=(SELECT COUNT(*) FROM tv_episodes WHERE title_id=media_titles.id) WHERE id=?",
+            (title_id,),
+        )
+
+    return {"added": added, "updated": updated, "removed": removed,
+            "total": len(files), "show_dir": str(show_dir)}
