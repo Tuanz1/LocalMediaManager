@@ -4,7 +4,7 @@ import {
   FIELD_LABELS, Modal, TaskPanel, BatchModal, ScrapeModal, OrganizeModal,
   SettingsModal, DeleteModal, DuplicateModal, MarkScrapedModal, VideoScrapeModal,
   TvCompareModal, VideoBatchModal, TvNodeDetail, formatRating, applyTheme,
-  VideoNamingModal, NamingNotice,
+  VideoNamingModal, NamingNotice, VideoDuplicateModal,
 } from './components'
 import { Player, PlaylistModal } from './player'
 import { notify, notifyClear, subscribeNotify } from './notify'
@@ -176,8 +176,8 @@ const mediaBadges = (m = {}) => {
 }
 
 // ---- 音乐条目状态：与影视保持同一套语义 ----
-// 绿 = 已刮削且核心字段齐全、有封面；黄 = 已刮削但有短板（缺核心字段 / 无封面）；红 = 未刮削
-// 注：genre / track 在现有库里大面积为空（流派缺 534/551、音轨缺 327/551），属于源标签缺失而非刮削失败，
+// 绿 = 核心字段齐全、有封面；黄 = 存在短板（缺核心字段 / 无封面）；红 = 元数据不完整
+// 注：genre / track 在现有库里大面积为空（流派缺 534/551、音轨缺 327/551），属于源标签缺失，
 //     不计入状态判定，否则整张表恒为黄色、状态色失去意义；只在详情里作为提示展示。
 const TRACK_CORE_FIELDS = [
   ['title', '标题'], ['artist', '艺术家'], ['album', '专辑'], ['year', '年份'],
@@ -190,9 +190,9 @@ const trackStatus = (t = {}) => {
   return 'green'
 }
 const trackStatusText = (t = {}) => ({
-  green: '已刮削，元数据与封面齐全',
-  yellow: '已刮削，但存在缺失字段或没有封面',
-  red: '未刮削',
+  green: '元数据与封面齐全',
+  yellow: '存在缺失字段或没有封面',
+  red: '元数据不完整',
 }[trackStatus(t)])
 // 列表徽标：格式 / 无损 / 封面 —— 与影视 media-badge 同一套样式
 const trackBadges = (t = {}) => {
@@ -593,6 +593,14 @@ function App() {
     if (deleteConfirm.shouldSkip()) deleteIds(selectedIds)
     else setModal('delete')
   }
+  const deleteVideoDuplicates = async (selections) => {
+    try {
+      const res = await api.deleteVideoDuplicates(selections)
+      setModal('')
+      setSelectedIds([])
+      startTask(res.task_id, null, '删除重复条目')
+    } catch (e) { setToast(e.message) }
+  }
   const afterTask = async (meta = {}) => {
     // 后台任务（刮削 / 重命名 / 整理）结束后就地刷新，不等用户切换界面：
     // 列表、当前条目详情、展开中的季与分集、季/集详情面板、以及所有图片缓存。
@@ -932,6 +940,8 @@ function App() {
                     <button className="btn subtle" disabled={!detail} onClick={() => setModal('videoscrape')}>刮削此片</button>
                     <button className="btn subtle" disabled={!detail} title="检查目录与文件命名是否符合 Emby 规则"
                       onClick={() => detail && checkNaming(detail.id)}>检查命名</button>
+                    <button className="btn subtle" onClick={() => setModal('videoduplicates')}
+                      title="检测重复电影/节目，对比清晰度与集数后选择保留项">重复检测</button>
                     {mediaTab === 'tv' && <>
                       <button className="btn subtle" onClick={regroupTv} title="按剧集目录重新聚合季与分集">重新归类</button>
                       <button className="btn subtle" onClick={expandAllTv}>展开全部</button>
@@ -997,9 +1007,6 @@ function App() {
                               <div className="track-cell-body">
                                 <span className="track-title" title={t.title || t.rel_path}>{t.title || t.rel_path?.split('/').pop()}</span>
                                 <span className="media-badges">
-                                  {!!Number(t.scraped)
-                                    ? <em className="media-badge ok" title="元数据已刮削，整理全库会跳过">已刮削</em>
-                                    : <em className="media-badge bad" title="尚未刮削元数据">未刮削</em>}
                                   {trackBadges(t).map(([label, kind], i) => <em key={i} className={`media-badge ${kind}`} title={label}>{label}</em>)}
                                 </span>
                                 <small>{t.rel_path}</small>
@@ -1012,7 +1019,7 @@ function App() {
                     }
                     if (mediaTab === 'movie') {
                       return (
-                        <tr key={t.id} className={`row-status-${rowStatus[t.id] || (t.scraped ? 'green' : 'red')}${detail?.id === t.id ? ' active' : ''}`} onClick={(e) => handleRowSelect(e, t.id, () => openTrack(t.id))} title={`${rowStatus[t.id] === 'yellow' ? '存在命名问题或缺集' : (t.scraped ? '已刮削' : '未刮削')}（Shift + 点击可连续多选）`}>
+                        <tr key={t.id} className={`row-status-${rowStatus[t.id] || (t.scraped ? 'green' : 'red')}${detail?.id === t.id ? ' active' : ''}`} onClick={(e) => handleRowSelect(e, t.id, () => openTrack(t.id))} title={rowStatus[t.id] === 'yellow' ? '存在命名问题或缺集（Shift + 点击可连续多选）' : '查看条目元数据（Shift + 点击可连续多选）'}>
                           {videoBatchMode && (
                             <td className="tree-cell" onClick={(e) => e.stopPropagation()}>
                               <input type="checkbox" checked={selectedIds.includes(t.id)} onChange={() => toggle(t.id)} />
@@ -1167,9 +1174,6 @@ function App() {
                 <div><h2>{detail.title}</h2><p className="muted">{detail.artist} · {detail.album}</p></div>
               </div>
               <div className="detail-status-row">
-                <span className={`status-chip ${detail.scraped ? 'ok' : 'warn'}`} title="元数据是否已刮削">
-                  {detail.scraped ? '已刮削' : '未刮削'}
-                </span>
                 <span className={`status-chip ${Number(detail.has_cover) ? 'ok' : 'warn'}`} title="内嵌封面或同目录专辑图">
                   {Number(detail.has_cover) ? '有封面' : '无封面'}
                 </span>
@@ -1179,7 +1183,7 @@ function App() {
                 </span>
                 {!!detail.format && <span className="status-chip" title="音频格式">{String(detail.format).toUpperCase()}</span>}
                 {(!detail.genre || !detail.track) && (
-                  <span className="status-chip" title="源文件标签本身缺少该字段，属于音乐源标签问题，不影响刮削状态">
+                  <span className="status-chip" title="源文件标签本身缺少该字段，属于音乐源标签问题，不影响条目状态">
                     源标签缺 {[!detail.genre && '流派', !detail.track && '音轨'].filter(Boolean).join('、')}
                   </span>
                 )}
@@ -1266,9 +1270,6 @@ function App() {
                 </div>
               </div>
               <div className="detail-status-row">
-                <span className={`status-chip ${detail.scraped ? 'ok' : 'warn'}`} title="元数据刮削状态">
-                  刮削：{detail.scraped ? '已完成' : '未刮削'}
-                </span>
                 <span className={`status-chip ${detailStatus.naming?.ok ? 'ok' : (detailStatus.naming ? 'warn' : '')}`}
                   title="Emby 命名规则检查结果">
                   命名：{detailStatus.loading && !detailStatus.naming ? '检查中…'
@@ -1403,6 +1404,8 @@ function App() {
       {modal === 'duplicates' && <DuplicateModal onClose={() => setModal('')} onConfirm={deleteIds} />}
       {modal === 'playlists' && <PlaylistModal selectedIds={selectedIds} allTracks={result.items} onClose={() => setModal('')} onPlay={playQueue} onStarted={startTask} />}
       {modal === 'videoBatch' && <VideoBatchModal ids={selectedIds} onClose={() => setModal('')} onDone={afterTask} />}
+      {modal === 'videoduplicates' && <VideoDuplicateModal mediaType={mediaTab}
+        onClose={() => setModal('')} onConfirm={deleteVideoDuplicates} />}
       {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail}
         settings={settings} onStarted={(id) => { startTask(id, { mediaId: detail.id }); setToast('已开始刮削，进度见右下角') }}
         onPrefsSaved={(s) => setSettings(s)}

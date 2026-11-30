@@ -109,6 +109,26 @@ export const api = {
   videoNamingApply: (id, paths) => request(`/api/media/${id}/naming/apply`, { method: 'POST', body: { paths: paths || [] } }),
   videoNamingOrganize: (id) => request(`/api/media/${id}/naming/organize`, { method: 'POST' }),
   videoSettings: () => request('/api/video/providers/config'),
+  videoDuplicates: (mediaType) => request(
+    '/api/duplicates/video?' + new URLSearchParams(mediaType ? { media_type: mediaType } : {})
+  ),
+  deleteVideoDuplicates: (selections) => request('/api/duplicates/video/delete', {
+    method: 'POST', body: { selections },
+  }),
+}
+
+// 影视重复删除的确认偏好与音乐删除分开，避免音乐端勾选后影视删除被跳过确认
+const VIDEO_DUP_CONFIRM_KEY = 'emmm_video_dup_skip_confirm'
+export const videoDupConfirm = {
+  shouldSkip: () => {
+    try { return localStorage.getItem(VIDEO_DUP_CONFIRM_KEY) === '1' } catch (_) { return false }
+  },
+  setSkip: (skip) => {
+    try {
+      if (skip) localStorage.setItem(VIDEO_DUP_CONFIRM_KEY, '1')
+      else localStorage.removeItem(VIDEO_DUP_CONFIRM_KEY)
+    } catch (_) {}
+  },
 }
 
 // 删除确认偏好：仅保存在本机浏览器，勾选「下次不再提醒」后跳过确认弹窗

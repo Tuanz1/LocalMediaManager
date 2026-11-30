@@ -1473,3 +1473,41 @@ tbody tr[class*="row-status-"] { transition: background var(--dur-hover) var(--e
   .tech-field { grid-template-columns: 64px minmax(0, 1fr); }
   .tech-field-num { grid-column: 2; text-align: left; }
 }
+
+/* ============================================================
+   影视重复检测 · 逐组保留 / 对比 / 确认删除
+   ============================================================ */
+.vdup-groups {
+  max-height: min(52vh, 460px); overflow-y: auto;
+  border: 1px solid var(--glass-line); border-radius: 12px;
+}
+.vdup-group { padding: 10px 12px; border-bottom: 1px solid rgba(120, 130, 160, .10); }
+.vdup-group:last-child { border-bottom: none; }
+.vdup-group-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.vdup-group-head strong { font-size: 14px; }
+.vdup-conf {
+  font-size: 11px; padding: 2px 7px; border-radius: 999px;
+  border: 1px solid var(--glass-line); color: var(--muted); background: var(--glass-soft);
+}
+.vdup-conf.exact { color: var(--success-ink); border-color: rgba(126, 224, 168, .45); background: var(--badge-green-bg); }
+
+.vdup-item {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 8px; margin: 4px 0; border: 1px solid var(--glass-line);
+  border-radius: 10px; background: var(--soft-white);
+}
+.vdup-item.kept { border-color: rgba(126, 224, 168, .45); }
+.vdup-item.marked { border-color: rgba(255, 120, 120, .45); background: var(--danger-bg); }
+.vdup-item input[type="radio"], .vdup-item input[type="checkbox"] { margin-top: 2px; flex: none; }
+.vdup-item-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
+.vdup-line { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.vdup-line strong { font-size: 13px; }
+.vdup-metrics { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--muted); }
+.vdup-metrics b { font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.vdup-item-main .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vdup-keep-line { margin-top: 6px; font-size: 11px; color: var(--muted); }
+
+@media (max-width: 720px) {
+  .vdup-metrics { gap: 3px 8px; }
+  .vdup-groups { max-height: 46vh; }
+}

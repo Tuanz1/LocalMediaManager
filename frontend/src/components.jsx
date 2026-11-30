@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { api, deleteConfirm } from './api'
+import { api, deleteConfirm, videoDupConfirm } from './api'
 import { notify } from './notify'
 import { assetUrl, tmdbProxy } from './mediaAssets'
 import { BrandIcon, SourceSelect } from './brandIcons'
@@ -590,6 +590,193 @@ export function DuplicateModal({ onClose, onConfirm }) {
                 </div>
               </div>
             ))}
+          </>
+        )
+      )}
+    </Modal>
+  )
+}
+
+const vdupSize = (bytes) => {
+  const n = Number(bytes || 0)
+  if (!n) return '—'
+  return n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${(n / 1024 ** 2).toFixed(0)} MB`
+}
+
+// 影视重复：逐组选择「保留哪一项」，只有被显式勾选的项才会进入删除提交。
+export function VideoDuplicateModal({ mediaType, onClose, onConfirm }) {
+  const [groups, setGroups] = useState(null)
+  const [picks, setPicks] = useState({})
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [confirming, setConfirming] = useState(false)
+  const [dontAsk, setDontAsk] = useState(false)
+  const skipConfirm = videoDupConfirm.shouldSkip()
+
+  const detect = async () => {
+    setLoading(true); setError(''); setConfirming(false)
+    try {
+      const data = await api.videoDuplicates(mediaType)
+      const list = data.groups || []
+      setGroups(list)
+      // 同片源/同 ID 的组默认勾选低质量副本；疑似同名组默认不选，必须人工确认。
+      const initial = {}
+      list.forEach((g) => {
+        initial[g.key] = {
+          keep_id: g.keep_id,
+          delete_ids: g.confidence === 'exact'
+            ? g.items.filter((i) => i.id !== g.keep_id).map((i) => i.id)
+            : [],
+        }
+      })
+      setPicks(initial)
+    } catch (e) { setError(e.message) }
+    finally { setLoading(false) }
+  }
+  useEffect(() => { detect() }, [mediaType])
+
+  const setKeep = (group, id) => setPicks((prev) => ({
+    ...prev, [group.key]: { keep_id: id, delete_ids: (prev[group.key]?.delete_ids || []).filter((x) => x !== id) },
+  }))
+  const toggleDelete = (group, id) => setPicks((prev) => {
+    const pick = prev[group.key] || { keep_id: group.keep_id, delete_ids: [] }
+    if (id === pick.keep_id) return prev
+    const delete_ids = pick.delete_ids.includes(id)
+      ? pick.delete_ids.filter((x) => x !== id)
+      : [...pick.delete_ids, id]
+    return { ...prev, [group.key]: { ...pick, delete_ids } }
+  })
+  const autoPick = () => setPicks((prev) => {
+    const next = { ...prev }
+    ;(groups || []).forEach((g) => {
+      next[g.key] = { keep_id: prev[g.key]?.keep_id || g.keep_id, delete_ids: g.items.filter((i) => i.id !== (prev[g.key]?.keep_id || g.keep_id)).map((i) => i.id) }
+    })
+    return next
+  })
+  const clearPicks = () => setPicks((prev) => {
+    const next = {}
+    Object.entries(prev).forEach(([key, pick]) => { next[key] = { ...pick, delete_ids: [] } })
+    return next
+  })
+
+  const selections = (groups || [])
+    .filter((g) => (picks[g.key]?.delete_ids || []).length > 0)
+    .map((g) => ({ key: g.key, keep_id: picks[g.key].keep_id, delete_ids: picks[g.key].delete_ids }))
+  const deleteCount = selections.reduce((n, s) => n + s.delete_ids.length, 0)
+  const deletedItems = (groups || []).flatMap((g) =>
+    (picks[g.key]?.delete_ids || []).map((id) => g.items.find((i) => i.id === id)).filter(Boolean)
+  )
+
+  const submit = () => {
+    if (!deleteCount) return
+    if (dontAsk) videoDupConfirm.setSkip(true)
+    onConfirm?.(selections)
+  }
+
+  return (
+    <Modal title="影视重复检测" onClose={onClose} wide>
+      {error && <p className="error">{error}</p>}
+      {loading && <p className="muted">正在比对片名、外部 ID 与季集信息…</p>}
+      {!loading && groups && (
+        groups.length === 0 ? (
+          <p className="muted">没有发现重复电影或节目。</p>
+        ) : confirming ? (
+          <>
+            <div className="danger-banner">
+              <strong>将移入废纸篓 {deleteCount} 个条目</strong>
+              <span>只删除你在上一步勾选的版本；每组保留项不动。文件可从系统废纸篓恢复，索引同步移除。</span>
+            </div>
+            <div className="delete-list">
+              {deletedItems.map((i) => (
+                <div key={i.id} className="muted small path">{i.title} {i.year} · {i.folder || i.rel_path}</div>
+              ))}
+            </div>
+            <label className="check-field skip-confirm">
+              <input type="checkbox" checked={dontAsk} onChange={(e) => setDontAsk(e.target.checked)} />
+              <span>下次不再提醒，确认后直接移入废纸篓</span>
+            </label>
+            <div className="modal-actions">
+              <button className="btn danger" onClick={submit}>确认删除 ({deleteCount})</button>
+              <button className="btn subtle" onClick={() => setConfirming(false)}>返回修改</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="dup-toolbar">
+              <div className="muted small">
+                每组先选「保留」项，再勾选要删除的版本。清晰度、编码、HDR、集数等信息用于人工比对；
+                同片源组默认勾选低质量副本，疑似同名组默认不选，避免误删。
+              </div>
+              <div className="dup-summary">
+                <span>发现 <strong>{groups.length}</strong> 组重复候选，待删 <strong>{deleteCount}</strong> 项</span>
+                <div className="row">
+                  <button className="btn subtle small-btn" onClick={autoPick}>每组保留推荐项</button>
+                  <button className="btn subtle small-btn" onClick={clearPicks}>清空选择</button>
+                  <button className="btn subtle small-btn" onClick={detect}>重新检测</button>
+                </div>
+              </div>
+            </div>
+            <div className="vdup-groups">
+              {groups.map((g) => {
+                const pick = picks[g.key] || { keep_id: g.keep_id, delete_ids: [] }
+                const kept = g.items.find((i) => i.id === pick.keep_id)
+                return (
+                  <div key={g.key} className="vdup-group">
+                    <div className="vdup-group-head">
+                      <strong>{g.items[0]?.title || g.key}</strong>
+                      <span className={`vdup-conf ${g.confidence}`}>
+                        {g.confidence === 'exact' ? '同片源 / 同外部 ID' : '疑似同名 · 请人工确认'}
+                      </span>
+                      <span className="muted small">{g.media_type === 'tv' ? '节目' : '电影'} · {g.count} 项</span>
+                    </div>
+                    {g.items.map((i) => {
+                      const marked = pick.delete_ids.includes(i.id)
+                      return (
+                        <div key={i.id} className={`vdup-item${marked ? ' marked' : ''}${pick.keep_id === i.id ? ' kept' : ''}`}>
+                          <input type="radio" name={`vdup-keep-${g.key}`} checked={pick.keep_id === i.id}
+                            onChange={() => setKeep(g, i.id)} title="保留这一项" />
+                          <input type="checkbox" checked={marked} disabled={pick.keep_id === i.id}
+                            onChange={() => toggleDelete(g, i.id)} title="删除这一项" />
+                          <div className="vdup-item-main">
+                            <div className="vdup-line">
+                              <strong>{i.title}</strong>
+                              <span className="muted small">{i.year}</span>
+                              {i.recommended && <span className="dup-keep">★ 推荐保留</span>}
+                              {marked && <span className="dup-mark-del">待删</span>}
+                            </div>
+                            <div className="vdup-metrics">
+                              <span>清晰度 <b>{i.resolution || '—'}</b></span>
+                              <span>编码 <b>{i.codec || '—'}</b></span>
+                              <span>HDR <b>{i.hdr || 'SDR'}</b></span>
+                              <span>位深 <b>{i.bit_depth ? `${i.bit_depth}bit` : '—'}</b></span>
+                              <span>帧率 <b>{i.frame_rate || '—'}</b></span>
+                              <span>音频 <b>{i.audio_codec || '—'}{i.audio_channels ? ` ${i.audio_channels}ch` : ''}</b></span>
+                              <span>码率 <b>{i.bitrate ? `${(i.bitrate / 1e6).toFixed(1)} Mbps` : '—'}</b></span>
+                              <span>大小 <b>{vdupSize(i.total_size)}</b></span>
+                              {g.media_type === 'tv' && <>
+                                <span>集数 <b>{i.episode_count} 集</b></span>
+                                <span>季数 <b>{i.season_count} 季</b></span>
+                                <span>集号 <b>{i.episode_summary || '—'}</b></span>
+                              </>}
+                              <span>字幕 <b>{i.has_subtitle ? '有' : '无'}</b></span>
+                              <span>评分 <b>{i.quality_score}</b></span>
+                            </div>
+                            <div className="muted small path">{i.folder || i.rel_path} · {i.quality_label}</div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                    <div className="vdup-keep-line">当前保留：{kept?.title || '—'}（保留项不可勾选删除）</div>
+                  </div>
+                )
+              })}
+            </div>
+            <div className="modal-actions">
+              <button className="btn danger" disabled={!deleteCount}
+                onClick={() => (skipConfirm ? submit() : setConfirming(true))}>
+                移入废纸篓 ({deleteCount})
+              </button>
+            </div>
           </>
         )
       )}

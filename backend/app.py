@@ -17,6 +17,7 @@ import dialog
 import emby
 import playlists
 import services
+import video_duplicates
 from config import DATA_DIR
 from db import connect, get_settings, init_db, now, row_to_dict, set_setting
 from metadata import field_snapshot, read_metadata
@@ -390,6 +391,40 @@ def duplicates(mode: str = "meta"):
         raise HTTPException(400, "mode 只能是 meta 或 file")
     groups = services.find_duplicates(mode)
     return {"mode": mode, "groups": groups, "total": len(groups)}
+
+
+class VideoDuplicateSelection(BaseModel):
+    key: str
+    keep_id: int
+    delete_ids: list[int] = []
+
+
+class VideoDuplicateDeleteIn(BaseModel):
+    selections: list[VideoDuplicateSelection] = []
+
+
+@app.get("/api/duplicates/video")
+@app.get("/api/video/duplicates")
+def video_duplicates_api(media_type: str = ""):
+    """影视重复候选：展示各版本清晰度 / 集数等，供用户选择保留项。"""
+    groups = video_duplicates.detect(media_type or None)
+    return {"groups": groups, "total": len(groups)}
+
+
+@app.post("/api/duplicates/video/delete")
+@app.post("/api/video/duplicates/delete")
+def delete_video_duplicates_api(body: VideoDuplicateDeleteIn):
+    # 校验在任务启动前同步完成：重复组变化 / 删掉保留项 / 删空一组一律整批拒绝。
+    try:
+        ids = video_duplicates.validate_selection([s.model_dump() for s in body.selections])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    task_id = manager.run(
+        "delete",
+        lambda report, cancelled: video_duplicates.delete_titles(ids, None, report, cancelled),
+        total=len(ids),
+    )
+    return {"task_id": task_id, "ids": ids}
 
 
 @app.get("/api/filters")
