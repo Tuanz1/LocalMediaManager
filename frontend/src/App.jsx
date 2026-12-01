@@ -504,6 +504,23 @@ function App() {
     setTaskCenterOpen(true)
   }
 
+  // 从「整理下载目录」的识别结果直接进入刮削界面。
+  // 后端已确认候选并完成归集/登记，这里只需载入对应影视条目并打开既有弹窗。
+  const openIngestScrape = async (mediaId, itemId, mediaType) => {
+    try {
+      if (mediaType && mediaTab !== mediaType) setMediaTab(mediaType)
+      const media = await api.mediaDetail(mediaId)
+      // 切换媒体页签会清空详情（现有行为），等该 effect 先跑完再写入本次详情。
+      if (mediaType && mediaTab !== mediaType) await new Promise((r) => setTimeout(r, 50))
+      setDetail(media)
+      setForm({ ...media })
+      setModal('videoscrape')
+      setToast('已带入选定候选，确认后开始刮削与命名')
+    } catch (e) {
+      setToast(`打开刮削界面失败：${e.message}`)
+    }
+  }
+
   // 完成后保留数秒供查看结果，再自动从任务中心清除（历史记录仍可在设置里查）。
   const scheduleTaskClear = (taskId) => {
     setTimeout(() => {
@@ -867,6 +884,8 @@ function App() {
               </div>
             )}
           </div>
+          <button className="btn subtle" title="扫描下载目录，识别媒体类型并用 TMDB 匹配候选，进入刮削与命名"
+            onClick={() => setModal('ingest')}>整理下载目录</button>
           <button className="btn subtle icon-only" title="设置" onClick={() => setModal('settings')}>⚙</button>
         </div>
       </header>
@@ -951,8 +970,6 @@ function App() {
                   <>
                     <button className="btn subtle" onClick={() => loadTracks(1)}>刷新列表</button>
                     <button className="btn subtle" onClick={videoAuto} title="自动刮削全部未刮削的电影/剧集">整理全库</button>
-                    <button className="btn subtle" onClick={() => setModal('ingest')}
-                      title="扫描下载目录，自动分类为音乐/电影/节目并迁移到分类子目录">整理下载目录</button>
                     <button className="btn subtle" disabled={!detail} onClick={() => setModal('videoscrape')}>刮削此片</button>
                     <button className="btn subtle" disabled={!detail} title="检查目录与文件命名是否符合 Emby 规则"
                       onClick={() => detail && checkNaming(detail.id)}>检查命名</button>
@@ -1430,7 +1447,7 @@ function App() {
       {modal === 'episodeaudit' && <EpisodeAuditModal
         onClose={() => setModal('')} onStarted={startTask} />}
       {modal === 'ingest' && <IngestModal
-        onClose={() => setModal('')} startTask={startTask} />}
+        onClose={() => setModal('')} startTask={startTask} onScrape={openIngestScrape} />}
       {modal === 'videoscrape' && detail && <VideoScrapeModal key={detail.id} media={detail}
         settings={settings} onStarted={(id) => { startTask(id, { mediaId: detail.id }); setToast('已开始刮削，进度见右下角') }}
         onPrefsSaved={(s) => setSettings(s)}

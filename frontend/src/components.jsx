@@ -2690,11 +2690,13 @@ const INGEST_STATUS_LABEL = {
   skipped: '已跳过', incomplete: '下载未完成', failed: '失败',
 }
 
-export function IngestModal({ onClose, startTask }) {
+export function IngestModal({ onClose, startTask, onScrape }) {
   const [data, setData] = useState(null)
   const [selected, setSelected] = useState({})
   const [busy, setBusy] = useState('')
+  const [progress, setProgress] = useState('')
   const [msg, setMsg] = useState('')
+  const [msgError, setMsgError] = useState(false)
   const [showConfig, setShowConfig] = useState(false)
   const [dirInput, setDirInput] = useState('')
   const [cats, setCats] = useState({ movie: '电影', tv: '节目', music: '音乐' })
@@ -2720,43 +2722,72 @@ export function IngestModal({ onClose, startTask }) {
 
   useEffect(() => { load(); return () => clearInterval(pollRef.current) }, [])
 
-  const pollUntilIdle = (label) => {
+  const pollUntilIdle = (label, taskId) => {
     setBusy(label)
-    let ticks = 0
-    let lastFingerprint = ''
-    let stable = 0
+    setProgress('任务已提交…')
     clearInterval(pollRef.current)
+    let ticks = 0
     pollRef.current = setInterval(async () => {
       ticks += 1
       try {
-        const res = await api.ingestItems()
-        setData(res)
-        const fingerprint = (res.items || [])
-          .map((i) => `${i.id}:${i.status}:${Math.round((i.confidence || 0) * 100)}:${i.target_name || ''}`)
-          .join('|')
-        stable = fingerprint === lastFingerprint ? stable + 1 : 0
-        lastFingerprint = fingerprint
-        if ((ticks > 2 && stable >= 2) || ticks > 40) {
+        if (taskId) {
+          // 任务中心权威状态：直接展示后端 progress.message，避免靠清单指纹猜测完成。
+          const task = await api.task(taskId)
+          const parts = [task.done ? `${task.done}${task.total ? `/${task.total}` : ''}` : '', task.message]
+            .filter(Boolean)
+          setProgress(parts.join(' · '))
+          if (['done', 'failed', 'cancelled'].includes(task.status)) {
+            clearInterval(pollRef.current)
+            setBusy('')
+            setProgress('')
+            setMsgError(task.status !== 'done')
+            setMsg(`${label}${task.status === 'done' ? '完成' : '未完成'}：${task.message || '—'}`)
+            load()
+            return
+          }
+        }
+        if (ticks > 120) {
           clearInterval(pollRef.current)
-          setBusy('')
-          setMsg(`${label}完成`)
+          setBusy(''); setProgress('')
+          setMsgError(true); setMsg(`${label}超时，请到任务中心查看进度`)
         }
       } catch (e) {
         clearInterval(pollRef.current)
-        setBusy('')
-        setMsg(e.message)
+        setBusy(''); setProgress('')
+        setMsgError(true); setMsg(e.message)
       }
-    }, 2000)
+    }, 1200)
   }
 
   const runTask = async (fn, label, meta) => {
+    setMsgError(false); setMsg('')
     try {
       const res = await fn()
       if (res?.task_id) {
         startTask?.(res.task_id, meta || null, label)
-        pollUntilIdle(label)
+        pollUntilIdle(label, res.task_id)
+      } else {
+        setMsg(res?.message || `${label}完成`)
+        load()
       }
-    } catch (e) { setMsg(e.message) }
+    } catch (e) { setMsgError(true); setMsg(e.message) }
+  }
+
+  // 「去刮削」：后端会确认最可能的候选、必要时先归集并登记媒体文件，
+  // 拿到 media_id 后交给上层打开既有的刮削界面，刮削完按设置自动命名。
+  const scrapeItem = async (item) => {
+    setBusy('准备刮削'); setMsgError(false); setMsg(''); setProgress('')
+    try {
+      const res = await api.ingestScrapeEntry(item.id)
+      setMsg(res.message || `已准备「${res.title || item.name}」`)
+      load()
+      onScrape?.(res.media_id, item.id, res.media_type || item.kind)
+    } catch (e) {
+      setMsgError(true)
+      setMsg(`进入刮削失败：${e.message}`)
+      setBusy(''); setProgress('')
+      load()
+    }
   }
 
   const saveConfig = async (nextDirs, nextCats) => {
@@ -2827,6 +2858,17 @@ export function IngestModal({ onClose, startTask }) {
   ].map((g) => ({ ...g, rows: items.filter((i) => i.kind === g.kind && i.status !== 'moved' && i.status !== 'skipped') }))
     .filter((g) => g.rows.length)
 
+  const counts = data?.counts || {}
+  const identifiedCount = (counts.identified || 0) + (counts.confirmed || 0) + (counts.moved || 0) + (counts.scraped || 0)
+  const confirmedCount = (counts.confirmed || 0) + (counts.moved || 0) + (counts.scraped || 0)
+  const steps = [
+    { label: '扫描', hint: items.length ? `${items.length} 项` : '未扫描', done: items.length > 0 },
+    { label: '识别', hint: identifiedCount ? `${identifiedCount} 项` : '待识别', done: identifiedCount > 0 },
+    { label: '确认归集', hint: confirmedCount ? `${confirmedCount} 项` : '待确认', done: confirmedCount > 0 },
+    { label: '刮削命名', hint: counts.scraped ? `${counts.scraped} 项` : '待刮削', done: counts.scraped > 0 },
+  ]
+  const activeStep = steps.findIndex((s) => !s.done)
+
   return (
     <Modal title="整理下载目录" onClose={onClose} wide>
       <div className="ingest-head">
@@ -2854,6 +2896,17 @@ export function IngestModal({ onClose, startTask }) {
         </div>
       </div>
 
+      <div className="ingest-steps">
+        {steps.map((step, index) => (
+          <div key={step.label}
+            className={`ingest-step${step.done ? ' done' : ''}${index === activeStep ? ' active' : ''}`}>
+            <span className="ingest-step-no">{step.done ? '✓' : index + 1}</span>
+            <span className="ingest-step-label">{step.label}</span>
+            <small>{step.hint}</small>
+          </div>
+        ))}
+      </div>
+
       {showConfig && (
         <div className="ingest-config">
           <div className="ingest-config-row">
@@ -2878,7 +2931,11 @@ export function IngestModal({ onClose, startTask }) {
         </div>
       )}
 
-      {!!msg && <p className="ingest-msg">{busy ? `${busy}中…` : msg}</p>}
+      {(busy || msg) && (
+        <p className={`ingest-msg${msgError ? ' error' : ''}`}>
+          {busy ? `${busy}中…${progress ? ` · ${progress}` : ''}` : msg}
+        </p>
+      )}
 
       <div className="ingest-list">
         {!items.length && (
@@ -2901,6 +2958,7 @@ export function IngestModal({ onClose, startTask }) {
                       <span className="ingest-kind">{INGEST_KIND_LABEL[item.kind] || item.kind}</span>
                       <span className="ingest-name" title={item.path}>{item.name}</span>
                       <span className={`ingest-status s-${item.status}`}>{INGEST_STATUS_LABEL[item.status] || item.status}</span>
+                      {item.media_scraped && <span className="ingest-status s-scraped">已刮削</span>}
                       {item.confidence > 0 && (
                         <span className={`ingest-confidence${item.confidence >= 0.8 ? ' good' : item.confidence >= 0.5 ? ' mid' : ' bad'}`}>
                           {Math.round(item.confidence * 100)}%
@@ -2913,8 +2971,25 @@ export function IngestModal({ onClose, startTask }) {
                       {item.file_count ? ` · 共 ${item.file_count} 个文件` : ''}
                       {item.size ? ` · ${ingestSize(item.size)}` : ''}
                       {item.reason ? ` · ${item.reason}` : ''}
+                      {item.target_name ? ` · 已归集：${item.target_name.split(/[\\/]/).pop()}` : ''}
                       {item.error ? ` · ${item.error}` : ''}
                     </div>
+                    {item.candidates?.length > 0 && !['music', 'unknown'].includes(item.kind) && (
+                      <div className="ingest-pick">
+                        {item.candidates[0].poster && (
+                          <img className="ingest-pick-poster" src={tmdbProxy(item.candidates[0].poster)} alt="" />
+                        )}
+                        <div className="ingest-pick-info">
+                          <span className="ingest-pick-label">最可能：</span>
+                          <strong>{item.candidates[0].title || item.name}</strong>
+                          {item.candidates[0].year ? <span> · {item.candidates[0].year}</span> : null}
+                          <small>匹配度 {Math.round(item.candidates[0].score || 0)} · TMDB #{item.candidates[0].id}</small>
+                        </div>
+                        <button className="btn small-btn" disabled={!!busy}
+                          title="确认该候选、必要时先归集，然后打开刮削界面写入元数据/NFO/海报并按规则命名"
+                          onClick={() => scrapeItem(item)}>去刮削 →</button>
+                      </div>
+                    )}
                     {item.candidates?.length > 0 && (
                       <div className="ingest-candidates">
                         {item.candidates.slice(0, 4).map((cand) => {

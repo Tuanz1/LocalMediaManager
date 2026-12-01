@@ -125,6 +125,7 @@ export const api = {
   ingestIdentify: (ids) => request('/api/ingest/identify', { method: 'POST', body: { ids: ids || [] } }),
   ingestApply: (ids) => request('/api/ingest/apply', { method: 'POST', body: { ids: ids || [] } }),
   ingestUpdateItem: (id, body) => request(`/api/ingest/items/${id}`, { method: 'POST', body }),
+  ingestScrapeEntry: (id) => request(`/api/ingest/items/${id}/scrape-entry`, { method: 'POST', body: {} }),
   ingestSkip: (ids) => request('/api/ingest/skip', { method: 'POST', body: { ids } }),
   ingestDeleteItem: (id) => request(`/api/ingest/items/${id}`, { method: 'DELETE' }),
 }

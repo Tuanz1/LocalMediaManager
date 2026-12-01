@@ -2012,6 +2012,18 @@ def ingest_delete_item(item_id: int):
     return ingest.delete_item(item_id)
 
 
+@app.post("/api/ingest/items/{item_id}/scrape-entry")
+def ingest_prepare_scrape(item_id: int):
+    """确认候选、归集并登记媒体，返回可直接打开刮削界面的 media_id。"""
+    import ingest
+    try:
+        return ingest.prepare_scrape_entry(item_id)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"进入刮削界面失败：{exc}")
+
+
 @app.post("/api/ingest/skip")
 def ingest_skip(body: IngestIdsIn):
     import ingest

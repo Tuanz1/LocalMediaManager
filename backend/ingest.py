@@ -375,12 +375,13 @@ def _identify_video(unit, provider, settings):
             break
     ranked = video_scrape.ranked_candidates(local, candidates)[:6]
     reduced = [{
-        "id": str(c.get("id") or ""),
+        # provider 归一化后字段是 external_id（TMDB numeric id），老数据兼容 id。
+        "id": str(c.get("external_id") or c.get("id") or ""),
         "title": c.get("title") or "",
         "year": str(c.get("year") or ""),
         "score": c.get("score") or 0,
         "reasons": c.get("reasons") or "",
-        "poster": c.get("poster_path") or "",
+        "poster": c.get("poster_url") or c.get("poster_path") or "",
         "overview": (c.get("overview") or "")[:160],
     } for c in ranked]
     confidence = float(reduced[0]["score"]) if reduced else 0.0
@@ -689,6 +690,305 @@ def apply_intake(ids=None, report=None, cancelled=None):
             "errors": errors, "message": message}
 
 
+# ---------------------------------------------------------------- 刮削衔接
+
+def _ensure_intake_source(root, media_type, category_name):
+    """按需把下载目录的分类子目录登记为数据源，供刮削界面写入 NFO/海报。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id, media_type FROM sources WHERE path=?", (str(root),)
+        ).fetchone()
+    if row:
+        if row["media_type"] != media_type:
+            raise ValueError(
+                f"「{root.name}」已登记为其它类型的数据源，无法作为{media_type}目录使用"
+            )
+        return row["id"]
+    with connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO sources(path,name,media_type,min_size_mb,exclude_patterns,"
+            "created_at,is_cloud,cloud_auto) VALUES(?,?,?,0,'',?,0,0)",
+            (str(root), f"下载整理 · {category_name}", media_type, _now()),
+        )
+        return cur.lastrowid
+
+
+def _file_values(path, parsed):
+    """登记媒体文件所需的技术字段；不做 ffprobe，避免进入刮削时长时间等待。"""
+    from video_scanner import _technical
+    try:
+        stat = path.stat()
+        tech = _technical(parsed, {}, path, stat)
+        return {
+            "mtime": stat.st_mtime, "size": stat.st_size,
+            "format": path.suffix.lower().lstrip("."),
+            "resolution": tech.get("resolution") or "",
+            "codec": tech.get("codec") or "", "hdr": tech.get("hdr") or "",
+            "audio_codec": tech.get("audio_codec") or "",
+            "audio_channels": tech.get("audio_channels") or "",
+            "frame_rate": tech.get("frame_rate") or "",
+            "bitrate": tech.get("bitrate") or 0,
+            "bit_depth": tech.get("bit_depth") or 0,
+            "duration": tech.get("duration") or 0,
+            "edition": tech.get("edition") or "",
+            "source_tag": tech.get("source_tag") or "",
+            "group_tag": tech.get("group_tag") or "",
+        }
+    except OSError:
+        return {"mtime": 0, "size": 0, "format": path.suffix.lower().lstrip(".")}
+
+
+def _register_intake_media(item, target, source_id, source_root):
+    """把单个已归集条目的文件登记进媒体库，返回 media_titles.id。"""
+    from video_scanner import normalize_title, parse_tv_path, parse_video_name
+
+    kind = item.get("kind")
+    choice = json.loads(item.get("choice_json") or "{}") or {}
+    title = str(choice.get("title") or item.get("clean_title")
+                or item.get("title_guess") or item.get("name") or "").strip()
+    year = str(choice.get("year") or item.get("year") or "").strip()
+    if not title:
+        raise ValueError("没有可用的媒体标题，无法进入刮削")
+
+    show_dir = Path(target)
+    if show_dir.is_file():
+        show_dir = show_dir.parent
+    if not show_dir.is_dir():
+        raise FileNotFoundError(f"归集目录不存在：{show_dir}")
+    videos = [
+        p for p in show_dir.rglob("*")
+        if p.is_file() and not p.name.startswith(".")
+        and p.suffix.lower() in VIDEO_EXTENSIONS
+        and not p.name.lower().endswith(INCOMPLETE_SUFFIXES)
+    ]
+    if not videos:
+        raise RuntimeError(f"「{show_dir.name}」中没有可用的视频文件，无法进入刮削")
+
+    root = Path(source_root)
+    def rel_to_source(path):
+        try:
+            return str(path.relative_to(root))
+        except ValueError:
+            return str(path)
+
+    if kind == "movie":
+        video = max(videos, key=lambda p: (p.stat().st_size if p.exists() else 0))
+        parsed = parse_video_name(video.name)
+        media_key = "movie:" + rel_to_source(video)
+        with connect() as conn:
+            found = conn.execute(
+                "SELECT id FROM media_titles WHERE source_id=? AND media_key=?",
+                (source_id, media_key),
+            ).fetchone()
+            if found:
+                media_id = found["id"]
+                conn.execute(
+                    "UPDATE media_titles SET title=?,year=?,updated_at=? WHERE id=?",
+                    (title, year, _now(), media_id),
+                )
+            else:
+                cur = conn.execute(
+                    "INSERT INTO media_titles(source_id,media_key,media_type,title,year,"
+                    "file_count,updated_at) VALUES(?,?,?,?,?,1,?)",
+                    (source_id, media_key, "movie", title, year, _now()),
+                )
+                media_id = cur.lastrowid
+            values = _file_values(video, parsed)
+            old = conn.execute(
+                "SELECT id FROM movie_files WHERE source_id=? AND path=?",
+                (source_id, str(video)),
+            ).fetchone()
+            if old:
+                conn.execute(
+                    "UPDATE movie_files SET title_id=?,rel_path=?,mtime=?,size=?,format=?,"
+                    "resolution=?,codec=?,hdr=?,audio_codec=?,audio_channels=?,frame_rate=?,"
+                    "bitrate=?,bit_depth=?,duration=?,edition=?,source_tag=?,group_tag=?,"
+                    "updated_at=? WHERE id=?",
+                    (media_id, rel_to_source(video), values["mtime"], values["size"],
+                     values.get("format", ""), values.get("resolution", ""), values.get("codec", ""),
+                     values.get("hdr", ""), values.get("audio_codec", ""),
+                     values.get("audio_channels", ""), values.get("frame_rate", ""),
+                     values.get("bitrate", 0), values.get("bit_depth", 0),
+                     values.get("duration", 0), values.get("edition", ""),
+                     values.get("source_tag", ""), values.get("group_tag", ""),
+                     _now(), old["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO movie_files(title_id,source_id,path,rel_path,mtime,size,format,"
+                    "resolution,codec,hdr,audio_codec,audio_channels,frame_rate,bitrate,bit_depth,"
+                    "duration,edition,source_tag,group_tag,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (media_id, source_id, str(video), rel_to_source(video),
+                     values["mtime"], values["size"], values.get("format", ""),
+                     values.get("resolution", ""), values.get("codec", ""), values.get("hdr", ""),
+                     values.get("audio_codec", ""), values.get("audio_channels", ""),
+                     values.get("frame_rate", ""), values.get("bitrate", 0),
+                     values.get("bit_depth", 0), values.get("duration", 0),
+                     values.get("edition", ""), values.get("source_tag", ""),
+                     values.get("group_tag", ""), _now()),
+                )
+        return media_id
+
+    # 节目：按剧集根目录的相对路径解析季/集，逐集登记
+    found_episodes = []
+    for video in videos:
+        info = parse_tv_path(str(video.relative_to(show_dir)))
+        season = int(info.get("season") or 0)
+        episode = int(info.get("episode") or 0)
+        if episode > 0:
+            found_episodes.append((video, season, episode, info))
+    if not found_episodes and len(videos) == 1:
+        found_episodes.append((videos[0], 1, 1, parse_video_name(videos[0].name)))
+    if not found_episodes:
+        raise RuntimeError("没能从文件名识别出任何集号，请先在待办清单里确认剧集名称")
+
+    media_key = "tv:" + normalize_title(title).lower() + "|" + year
+    with connect() as conn:
+        found = conn.execute(
+            "SELECT id FROM media_titles WHERE source_id=? AND media_key=?",
+            (source_id, media_key),
+        ).fetchone()
+        if found:
+            media_id = found["id"]
+            conn.execute(
+                "UPDATE media_titles SET title=?,year=?,updated_at=? WHERE id=?",
+                (title, year, _now(), media_id),
+            )
+        else:
+            cur = conn.execute(
+                "INSERT INTO media_titles(source_id,media_key,media_type,title,year,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (source_id, media_key, "tv", title, year, _now()),
+            )
+            media_id = cur.lastrowid
+        season_ids = {}
+        seen_episodes = set()
+        for video, season, episode, info in found_episodes:
+            if (season, episode) in seen_episodes:
+                continue
+            seen_episodes.add((season, episode))
+            if season not in season_ids:
+                row = conn.execute(
+                    "SELECT id FROM tv_seasons WHERE title_id=? AND season_number=?",
+                    (media_id, season),
+                ).fetchone()
+                if row:
+                    season_ids[season] = row["id"]
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO tv_seasons(title_id,season_number,updated_at) VALUES(?,?,?)",
+                        (media_id, season, _now()),
+                    )
+                    season_ids[season] = cur.lastrowid
+            values = _file_values(video, parse_video_name(video.name))
+            episode_title = str(info.get("episode_title") or "")
+            old = conn.execute(
+                "SELECT id FROM tv_episodes WHERE source_id=? AND path=?",
+                (source_id, str(video)),
+            ).fetchone()
+            if old:
+                conn.execute(
+                    "UPDATE tv_episodes SET title_id=?,season_id=?,season_number=?,episode_number=?,"
+                    "title=?,rel_path=?,mtime=?,size=?,format=?,resolution=?,codec=?,hdr=?,"
+                    "audio_codec=?,audio_channels=?,frame_rate=?,bitrate=?,bit_depth=?,duration=?,"
+                    "updated_at=? WHERE id=?",
+                    (media_id, season_ids[season], season, episode, episode_title,
+                     rel_to_source(video), values["mtime"], values["size"],
+                     values.get("format", ""), values.get("resolution", ""),
+                     values.get("codec", ""), values.get("hdr", ""),
+                     values.get("audio_codec", ""), values.get("audio_channels", ""),
+                     values.get("frame_rate", ""), values.get("bitrate", 0),
+                     values.get("bit_depth", 0), values.get("duration", 0),
+                     _now(), old["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO tv_episodes(title_id,season_id,source_id,season_number,"
+                    "episode_number,title,path,rel_path,mtime,size,format,resolution,codec,hdr,"
+                    "audio_codec,audio_channels,frame_rate,bitrate,bit_depth,duration,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (media_id, season_ids[season], source_id, season, episode, episode_title,
+                     str(video), rel_to_source(video), values["mtime"], values["size"],
+                     values.get("format", ""), values.get("resolution", ""),
+                     values.get("codec", ""), values.get("hdr", ""),
+                     values.get("audio_codec", ""), values.get("audio_channels", ""),
+                     values.get("frame_rate", ""), values.get("bitrate", 0),
+                     values.get("bit_depth", 0), values.get("duration", 0), _now()),
+                )
+        conn.execute(
+            "UPDATE media_titles SET file_count=?,season_count=?,episode_count=? WHERE id=?",
+            (len(seen_episodes), len(season_ids), len(seen_episodes), media_id),
+        )
+    return media_id
+
+
+def prepare_scrape_entry(item_id, report=None):
+    """确认候选 → 必要时归集 → 登记媒体文件，返回可打开刮削界面的 media_id。"""
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
+    if not row:
+        raise ValueError("整理条目不存在")
+    item = dict(row)
+    kind = item.get("kind")
+    if kind not in ("movie", "tv"):
+        raise ValueError("只有电影和节目能从候选进入影视刮削界面；音乐请在音乐页刮削")
+
+    candidates = json.loads(item.get("candidate_json") or "[]") or []
+    choice = json.loads(item.get("choice_json") or "{}") or {}
+    # 用户没手动选时直接采用相似度最高的候选，并把结果回写到清单（所见即所用）。
+    if not choice.get("external_id") and candidates:
+        best = candidates[0]
+        choice = {
+            "title": best.get("title") or "",
+            "year": best.get("year") or "",
+            "external_id": best.get("id") or "",
+            "score": best.get("score") or 0,
+        }
+        if report:
+            report(message=f"采用推荐候选：{choice['title'] or '未命名'}")
+    if not choice.get("external_id"):
+        raise ValueError("还没有可用的候选媒体，请先点「批量识别」或在清单里选择候选")
+    with connect() as conn:
+        conn.execute(
+            "UPDATE intake_items SET choice_json=?,status='confirmed',error='',updated_at=? WHERE id=?",
+            (json.dumps(choice, ensure_ascii=False), _now(), item_id),
+        )
+    item["choice_json"] = json.dumps(choice, ensure_ascii=False)
+
+    target = str(item.get("target_name") or "")
+    if not target or not Path(target).exists():
+        if report:
+            report(message="先把媒体归集到分类目录…")
+        result = apply_intake([item_id], report=report)
+        if result.get("failed"):
+            raise RuntimeError("归集失败：" + "；".join(result.get("errors") or []))
+        with connect() as conn:
+            item = dict(conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone())
+        target = str(item.get("target_name") or "")
+
+    config = get_config()
+    category_name = config["categories"]["movie" if kind == "movie" else "tv"]
+    category_dir = Path(item["download_dir"]) / category_name
+    if not category_dir.is_dir():
+        raise FileNotFoundError(f"分类目录不存在：{category_dir}")
+    source_id = _ensure_intake_source(category_dir, kind, category_name)
+    if report:
+        report(message="登记媒体文件，准备打开刮削界面…")
+    media_id = _register_intake_media(item, target, source_id, category_dir)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE intake_items SET status='confirmed',media_id=?,error='',updated_at=? WHERE id=?",
+            (media_id, _now(), item_id),
+        )
+    label = choice.get("title") or item.get("title_guess") or item["name"]
+    return {
+        "item_id": item_id, "media_id": media_id, "media_type": kind,
+        "title": label, "folder": target,
+        "message": f"已确认「{label}」并归集，可继续刮削与命名",
+    }
+
+
 # ---------------------------------------------------------------- 清单
 
 def list_items():
@@ -709,12 +1009,29 @@ def list_items():
             row["choice"] = {}
         row.pop("mtime", None)
         items.append(row)
+    # 关联的影视库条目：用于清单里展示「已刮削 / 待刮削」状态。
+    with connect() as conn:
+        media_ids = [i.get("media_id") or 0 for i in items if i.get("media_id")]
+        media_rows = {}
+        if media_ids:
+            media_rows = {
+                r["id"]: dict(r) for r in conn.execute(
+                    "SELECT id,title,scraped FROM media_titles WHERE id IN ("
+                    + ",".join("?" * len(media_ids)) + ")", tuple(media_ids)
+                ).fetchall()
+            }
+    for item in items:
+        linked = media_rows.get(item.get("media_id") or 0) or {}
+        item["media_id"] = item.get("media_id") or 0
+        item["media_title"] = linked.get("title") or ""
+        item["media_scraped"] = bool(linked.get("scraped"))
     config = get_config()
     return {
         "items": items,
         "config": config,
         "counts": {
             "total": len(items),
+            "scraped": sum(1 for i in items if i["media_scraped"]),
             "pending": sum(1 for i in items if i["status"] == "pending"),
             "identified": sum(1 for i in items if i["status"] == "identified"),
             "confirmed": sum(1 for i in items if i["status"] == "confirmed"),

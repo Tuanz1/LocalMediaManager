@@ -115,8 +115,6 @@ CREATE TABLE IF NOT EXISTS movie_files (
     UNIQUE(source_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_movie_files_title ON movie_files(title_id);
-CREATE INDEX IF NOT EXISTS idx_media_images_owner ON media_images(owner_type, owner_id, image_type);
-CREATE INDEX IF NOT EXISTS idx_media_credits_owner ON media_credits(owner_type, owner_id, role_type);
 
 CREATE TABLE IF NOT EXISTS tv_seasons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -208,6 +206,8 @@ CREATE TABLE IF NOT EXISTS media_images (
     height INTEGER DEFAULT 0,
     selected INTEGER DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS idx_media_images_owner ON media_images(owner_type, owner_id, image_type);
+CREATE INDEX IF NOT EXISTS idx_media_credits_owner ON media_credits(owner_type, owner_id, role_type);
 
 CREATE TABLE IF NOT EXISTS media_subtitles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -309,6 +309,7 @@ CREATE TABLE IF NOT EXISTS intake_items (
     candidate_json TEXT NOT NULL DEFAULT '[]',
     choice_json TEXT NOT NULL DEFAULT '{}',
     target_name TEXT NOT NULL DEFAULT '',
+    media_id INTEGER DEFAULT 0,
     reason TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
     mtime REAL NOT NULL DEFAULT 0,
@@ -413,6 +414,10 @@ def init_db():
         ccols = {row[1] for row in conn.execute("PRAGMA table_info(media_credits)").fetchall()}
         if "profile_path" not in ccols:
             conn.execute("ALTER TABLE media_credits ADD COLUMN profile_path TEXT DEFAULT ''")
+        # 下载整理条目关联的影视库条目：从候选进入刮削界面后回填。
+        icols = {row[1] for row in conn.execute("PRAGMA table_info(intake_items)").fetchall()}
+        if "media_id" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN media_id INTEGER DEFAULT 0")
         # 视频位深：旧库补齐（扫描时由 ffprobe 或文件名推断写入）。
         for table in ("movie_files", "tv_episodes"):
             tcols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
