@@ -1935,6 +1935,7 @@ class IngestItemIn(BaseModel):
     clean_title: str | None = None
     year: str | None = None
     choice: dict | None = None
+    reset_identification: bool = False
 
 
 def _ingest_config_payload():
@@ -1987,6 +1988,18 @@ def ingest_identify(body: IngestIdsIn = IngestIdsIn()):
         return {"errors": [], "message": result["message"]}
 
     return {"task_id": manager.run("ingest_identify", worker)}
+
+
+@app.post("/api/ingest/batch-scrape")
+def ingest_batch_scrape(body: IngestIdsIn = IngestIdsIn()):
+    """按清单里的识别名称批量搜索候选、确认、归集并刮削命名。"""
+    import ingest
+
+    def worker(report, cancelled):
+        result = ingest.batch_scrape_intake(body.ids or None, report, cancelled)
+        return {"errors": result.get("errors") or [], "message": result["message"]}
+
+    return {"task_id": manager.run("ingest_batch_scrape", worker)}
 
 
 @app.post("/api/ingest/apply")

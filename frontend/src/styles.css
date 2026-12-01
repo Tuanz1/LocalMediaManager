@@ -1641,3 +1641,7 @@ tbody tr[class*="row-status-"] { transition: background var(--dur-hover) var(--e
 .ingest-cand.active { border-color: var(--blue); color: var(--blue); background: var(--field-focus); }
 .ingest-row-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .ingest-kind-select { width: 84px; font-size: 12px; }
+.ingest-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin: 1px 0 2px; }
+.ingest-title-line label { font-size: 12px; color: var(--muted); flex: none; }
+.ingest-title-input { width: 210px; max-width: 100%; font-size: 12px; padding: 3px 7px; }
+.ingest-title-input:focus { border-color: var(--blue); }

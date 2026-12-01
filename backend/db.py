@@ -310,6 +310,7 @@ CREATE TABLE IF NOT EXISTS intake_items (
     choice_json TEXT NOT NULL DEFAULT '{}',
     target_name TEXT NOT NULL DEFAULT '',
     media_id INTEGER DEFAULT 0,
+    manual_title INTEGER NOT NULL DEFAULT 0,
     reason TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
     mtime REAL NOT NULL DEFAULT 0,
@@ -418,6 +419,8 @@ def init_db():
         icols = {row[1] for row in conn.execute("PRAGMA table_info(intake_items)").fetchall()}
         if "media_id" not in icols:
             conn.execute("ALTER TABLE intake_items ADD COLUMN media_id INTEGER DEFAULT 0")
+        if "manual_title" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN manual_title INTEGER NOT NULL DEFAULT 0")
         # 视频位深：旧库补齐（扫描时由 ffprobe 或文件名推断写入）。
         for table in ("movie_files", "tv_episodes"):
             tcols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}

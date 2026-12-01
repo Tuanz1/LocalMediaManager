@@ -123,6 +123,7 @@ export const api = {
   ingestSaveConfig: (body) => request('/api/ingest/config', { method: 'POST', body }),
   ingestScan: () => request('/api/ingest/scan', { method: 'POST', body: {} }),
   ingestIdentify: (ids) => request('/api/ingest/identify', { method: 'POST', body: { ids: ids || [] } }),
+  ingestBatchScrape: (ids) => request('/api/ingest/batch-scrape', { method: 'POST', body: { ids: ids || [] } }),
   ingestApply: (ids) => request('/api/ingest/apply', { method: 'POST', body: { ids: ids || [] } }),
   ingestUpdateItem: (id, body) => request(`/api/ingest/items/${id}`, { method: 'POST', body }),
   ingestScrapeEntry: (id) => request(`/api/ingest/items/${id}/scrape-entry`, { method: 'POST', body: {} }),

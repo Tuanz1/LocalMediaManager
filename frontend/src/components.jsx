@@ -2700,6 +2700,7 @@ export function IngestModal({ onClose, startTask, onScrape }) {
   const [showConfig, setShowConfig] = useState(false)
   const [dirInput, setDirInput] = useState('')
   const [cats, setCats] = useState({ movie: '电影', tv: '节目', music: '音乐' })
+  const [nameDraft, setNameDraft] = useState({})
   const pollRef = useRef(null)
 
   const load = async () => {
@@ -2823,7 +2824,8 @@ export function IngestModal({ onClose, startTask, onScrape }) {
 
   const items = data?.items || []
   const chosenIds = items.filter((i) => selected[i.id]).map((i) => i.id)
-  const needsIdentify = items.some((i) => i.status === 'pending' && !i.candidates?.length)
+  const needsIdentify = items.some((i) => ['movie', 'tv'].includes(i.kind)
+    && !['moved', 'skipped', 'incomplete'].includes(i.status))
 
   const updateItem = async (id, body) => {
     try {
@@ -2833,6 +2835,27 @@ export function IngestModal({ onClose, startTask, onScrape }) {
         items: (d.items || []).map((i) => (i.id === id ? { ...i, ...body, choice: body.choice || i.choice } : i)),
       }))
     } catch (e) { setMsg(e.message) }
+  }
+
+  // 人工改识别名称：写回后端并让旧候选失效，下一次批量识别按新名字搜索。
+  const saveName = async (item) => {
+    const value = (nameDraft[item.id] ?? '').trim()
+    const current = item.clean_title || item.title_guess || ''
+    if (!value || value === current) return
+    setMsgError(false)
+    try {
+      await api.ingestUpdateItem(item.id, {
+        title_guess: value, clean_title: value, reset_identification: true,
+      })
+      setData((d) => ({
+        ...d,
+        items: (d.items || []).map((i) => (i.id === item.id ? {
+          ...i, title_guess: value, clean_title: value, candidates: [],
+          choice: {}, status: 'pending', confidence: 0, error: '',
+        } : i)),
+      }))
+      setMsg(`识别名称已改为「${value}」，点「批量识别」按新名字搜索并刮削`)
+    } catch (e) { setMsgError(true); setMsg(e.message) }
   }
 
   const chooseCandidate = (item, cand) => {
@@ -2888,7 +2911,8 @@ export function IngestModal({ onClose, startTask, onScrape }) {
           <button className="btn subtle small-btn" disabled={!!busy || !(data?.config?.dirs || []).length}
             onClick={() => runTask(api.ingestScan, '扫描')}>扫描下载目录</button>
           <button className="btn subtle small-btn" disabled={!!busy || !needsIdentify}
-            onClick={() => runTask(() => api.ingestIdentify([]), '识别')}>批量识别</button>
+            title="按每条的识别名称搜索 TMDB 候选，确认后自动归集、刮削并按需命名"
+            onClick={() => runTask(() => api.ingestBatchScrape([]), '批量识别')}>批量识别</button>
           <button className="btn small-btn" disabled={!!busy || !chosenIds.length}
             onClick={() => runTask(() => api.ingestApply(chosenIds), `迁移 ${chosenIds.length} 项`, { mediaId: null })}>
             执行迁移{chosenIds.length ? `（${chosenIds.length}）` : ''}
@@ -2963,6 +2987,20 @@ export function IngestModal({ onClose, startTask, onScrape }) {
                         <span className={`ingest-confidence${item.confidence >= 0.8 ? ' good' : item.confidence >= 0.5 ? ' mid' : ' bad'}`}>
                           {Math.round(item.confidence * 100)}%
                         </span>
+                      )}
+                    </div>
+                    <div className="ingest-title-line">
+                      <label>识别名称</label>
+                      <input className="input ingest-title-input"
+                        value={nameDraft[item.id] ?? (item.clean_title || item.title_guess || '')}
+                        onChange={(e) => setNameDraft((d) => ({ ...d, [item.id]: e.target.value }))}
+                        onBlur={() => saveName(item)}
+                        onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+                      <span className="muted small">不对可改，批量识别按此名称搜索</span>
+                      {['movie', 'tv'].includes(item.kind) && item.status !== 'incomplete' && (
+                        <button className="btn subtle small-btn" disabled={!!busy}
+                          title="按当前识别名称搜索候选，确认后打开刮削界面"
+                          onClick={() => scrapeItem(item)}>去刮削 →</button>
                       )}
                     </div>
                     <div className="ingest-meta">

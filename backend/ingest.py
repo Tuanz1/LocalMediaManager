@@ -122,6 +122,45 @@ def _unit_files(path):
     return stats
 
 
+# 「一周的朋友 1.mkv」「一周的朋友第08集.mp4」这类纯数字编号，
+# parse_video_name 不认（它会把尾巴的数字留在标题里），单独识别。
+_NUM_EP_RE = re.compile(r"^(?P<prefix>.+?)[\s._\-]*(?:第)?(?P<num>\d{1,4})(?:集)?$")
+
+
+def _parse_numeric_episode(name):
+    """返回 (公共标题, 集号)，不是纯数字结尾时返回 None。"""
+    stem = Path(name).stem
+    match = _NUM_EP_RE.match(stem)
+    if not match:
+        return None
+    prefix = re.sub(r"[\s._\-]+$", "", match.group("prefix")).strip()
+    number = int(match.group("num"))
+    if not prefix or len(prefix) < 2 or not 0 < number <= 9999:
+        return None
+    return prefix, number
+
+
+def _numeric_episode_signals(videos):
+    """把同名的纯数字编号文件聚成一组，返回最像剧集的一组。"""
+    groups = {}
+    for raw in videos[:200]:
+        found = _parse_numeric_episode(Path(raw).name)
+        if not found:
+            continue
+        prefix, number = found
+        groups.setdefault(prefix, {}).setdefault(Path(raw).stem, number)
+    best = None
+    for prefix, files in groups.items():
+        numbers = sorted(set(files.values()))
+        # 至少两集、编号从 1/2 起步且足够连续，避免把「精选 3 / 精选 99」误判为剧集。
+        if len(numbers) < 2 or numbers[0] > 2 or len(numbers) < numbers[-1] * 0.5:
+            continue
+        score = (len(numbers), -len(prefix))
+        if best is None or score > best[0]:
+            best = (score, {"prefix": prefix, "numbers": numbers, "files": files})
+    return best[1] if best else None
+
+
 def _video_signals(videos):
     """从视频文件名提炼剧集信号：集号数量、季目录、季数。"""
     from video_scanner import parse_video_name
@@ -134,7 +173,8 @@ def _video_signals(videos):
         if int(info.get("episode") or 0) > 0:
             episodes += 1
             seasons.add(int(info.get("season") or 0))
-    return {"episodes": episodes, "seasons": seasons, "parsed": parsed}
+    return {"episodes": episodes, "seasons": seasons, "parsed": parsed,
+            "numeric": _numeric_episode_signals(videos)}
 
 
 def classify_unit(path):
@@ -186,6 +226,16 @@ def classify_unit(path):
             "kind": "tv", "confidence": 0.9, "title_guess": title_guess,
             "year": year, "season_count": max(1, season_count),
             "reason": f"{signals['episodes']} 个文件带连续集号",
+        }
+    numeric = signals.get("numeric")
+    if numeric and len(numeric["numbers"]) >= 2:
+        # 从「一周的朋友 1…8」里提炼公共标题，刮削时直接用它搜索。
+        return {
+            "kind": "tv", "confidence": 0.9,
+            "title_guess": numeric["prefix"], "clean_title": numeric["prefix"],
+            "year": year, "season_count": 1,
+            "reason": (f"文件名「{numeric['prefix']}」有 {len(numeric['numbers'])} 个连续编号"
+                       f"（1-{numeric['numbers'][-1]}）"),
         }
     if stats["video"] == 1:
         # 单视频 + 无集号 → 电影；但文件名明确带季号时按节目处理
@@ -311,7 +361,7 @@ def scan_intake(report=None, cancelled=None):
                 "status": "pending", "kind": result["kind"],
                 "confidence": result["confidence"],
                 "title_guess": result["title_guess"],
-                "clean_title": result["title_guess"],
+                "clean_title": result.get("clean_title") or result["title_guess"],
                 "year": result["year"], "season_count": result["season_count"],
                 "error": "", "file_count": stats["audio"] + stats["video"] + stats["other"],
                 "video_count": stats["video"], "audio_count": stats["audio"],
@@ -319,6 +369,16 @@ def scan_intake(report=None, cancelled=None):
                 "is_dir": 1 if entry.is_dir() else 0,
                 "reason": result["reason"],
             }
+            # 人工改过的标题/类型不能被重扫覆盖，已识别结果也一并保留。
+            if old and old.get("manual_title"):
+                for key in ("title_guess", "clean_title", "year", "kind"):
+                    if old.get(key):
+                        values[key] = old[key]
+                if old.get("status") in ("identified", "confirmed", "failed"):
+                    for key in ("status", "confidence", "candidate_json",
+                                "choice_json", "media_id", "target_name", "error"):
+                        values[key] = old.get(key) or values.get(key, "" if key != "confidence" else 0)
+                values["manual_title"] = 1
         values.update({"download_dir": str(root), "path": path_str,
                        "name": entry.name, "updated_at": _now(),
                        "file_count": values["file_count"]})
@@ -591,6 +651,49 @@ def _organize_tv_seasons(folder):
     return notes
 
 
+def _normalize_tv_episode_names(folder, folder_name):
+    """把「剧名 1.mkv」这类纯数字分集改成 Emby 可识别的「剧名 - S01E01.mkv」。"""
+    from video_scanner import normalize_title, parse_video_name
+
+    title = str(folder_name or "").strip()
+    # 目录名常带年份后缀，文件名里不必重复
+    title = re.sub(r"\s*\(\d{4}\)\s*$", "", title).strip()
+    if len(title) < 2:
+        return []
+    notes = []
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        for name in sorted(filenames):
+            source = Path(dirpath) / name
+            if source.suffix.lower() not in VIDEO_EXTENSIONS:
+                continue
+            if int(parse_video_name(name).get("episode") or 0) > 0:
+                continue
+            found = _parse_numeric_episode(name)
+            if not found:
+                continue
+            prefix, number = found
+            a, b = normalize_title(prefix), normalize_title(title)
+            if a != b and a not in b and b not in a:
+                continue  # 文件名与剧名无关，不改（例如 sample）
+            new_stem = f"{title} - S01E{number:02d}"
+            dest = source.with_name(new_stem + source.suffix.lower())
+            if dest.exists() or _norm_path(dest) == _norm_path(source):
+                continue
+            old_stem = source.stem
+            source.rename(dest)
+            notes.append(f"{name} → {dest.name}")
+            for sibling in sorted(Path(dirpath).iterdir()):
+                if not sibling.is_file() or sibling == dest or sibling.stem != old_stem:
+                    continue
+                new_sibling = sibling.with_name(new_stem + sibling.suffix)
+                if new_sibling.exists():
+                    continue
+                sibling.rename(new_sibling)
+                notes.append(f"{sibling.name} → {new_sibling.name}")
+    return notes
+
+
 def _movie_folder_name(row):
     choice = json.loads(row.get("choice_json") or "{}")
     title = (choice.get("title") or row.get("clean_title")
@@ -658,6 +761,8 @@ def apply_intake(ids=None, report=None, cancelled=None):
                 if kind == "movie" and target.is_dir():
                     notes += _normalize_movie_folder(target, folder_name)
                 elif kind == "tv" and target.is_dir():
+                    # 纯数字编号先改成 S01E NN，再按季归入 Season 01
+                    notes += _normalize_tv_episode_names(target, folder_name)
                     notes += _organize_tv_seasons(target)
             elif kind == "music":
                 artist, album = _music_target_parts(row)
@@ -936,6 +1041,30 @@ def prepare_scrape_entry(item_id, report=None):
 
     candidates = json.loads(item.get("candidate_json") or "[]") or []
     choice = json.loads(item.get("choice_json") or "{}") or {}
+    # 清单里直接点「去刮削」时尚未识别：按当前（可能是人工改过的）名字即时搜索。
+    if not candidates and not choice.get("external_id"):
+        from video_providers import active_provider
+        provider = active_provider(get_settings())
+        if not provider:
+            raise RuntimeError("没有可用的影视刮削源（请先配置 TMDB Key）")
+        name = item.get("clean_title") or item.get("title_guess") or item["name"]
+        if report:
+            report(message=f"按「{name}」搜索候选…")
+        candidates, confidence, _ = _identify_video(item, provider, get_settings())
+        if not candidates:
+            raise ValueError(f"按「{name}」没有搜到候选，请先修改识别名称后再试")
+        best = candidates[0]
+        choice = {"title": best["title"], "year": best["year"],
+                  "external_id": best["id"], "score": best["score"]}
+        with connect() as conn:
+            conn.execute(
+                "UPDATE intake_items SET candidate_json=?, choice_json=?, confidence=?, "
+                "status='identified', error='', updated_at=? WHERE id=?",
+                (json.dumps(candidates, ensure_ascii=False),
+                 json.dumps(choice, ensure_ascii=False), confidence, _now(), item_id),
+            )
+        item["candidate_json"] = json.dumps(candidates, ensure_ascii=False)
+        item["choice_json"] = json.dumps(choice, ensure_ascii=False)
     # 用户没手动选时直接采用相似度最高的候选，并把结果回写到清单（所见即所用）。
     if not choice.get("external_id") and candidates:
         best = candidates[0]
@@ -987,6 +1116,116 @@ def prepare_scrape_entry(item_id, report=None):
         "title": label, "folder": target,
         "message": f"已确认「{label}」并归集，可继续刮削与命名",
     }
+
+
+def batch_scrape_intake(ids=None, report=None, cancelled=None):
+    """按当前识别名称批量：搜索候选 → 确认 → 归集 → 刮削 → 按需自动命名。"""
+    from video_providers import active_provider
+    import video_scrape
+    import video_write
+
+    settings = get_settings()
+    provider = active_provider(settings)
+    with connect() as conn:
+        if ids:
+            sql = ("SELECT * FROM intake_items WHERE id IN ("
+                   + ",".join("?" * len(ids)) + ") AND kind IN ('movie','tv') "
+                   "AND status NOT IN ('moved','skipped','incomplete')")
+            params = tuple(ids)
+        else:
+            sql = ("SELECT * FROM intake_items WHERE kind IN ('movie','tv') "
+                   "AND status IN ('pending','identified','confirmed','failed')")
+            params = ()
+        rows = [dict(r) for r in conn.execute(sql + " ORDER BY id", params).fetchall()]
+    if not rows:
+        return {"done": 0, "scraped": 0, "failed": 0, "message": "没有需要批量识别的影视条目"}
+
+    total = len(rows)
+    scraped = failed = 0
+    errors = []
+    for index, row in enumerate(rows, 1):
+        if cancelled and cancelled():
+            break
+        item_id = row["id"]
+        label = row.get("clean_title") or row.get("title_guess") or row["name"]
+        try:
+            if report:
+                report(done=index - 1, total=total,
+                       message=f"批量识别 {index}/{total}：{label[:22]}")
+            with connect() as conn:
+                latest = dict(conn.execute(
+                    "SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone())
+            candidates = json.loads(latest.get("candidate_json") or "[]") or []
+            choice = json.loads(latest.get("choice_json") or "{}") or {}
+            # 名字被人工改过（或还没识别）时，一律按当前名字重新搜索。
+            if not candidates or not choice.get("external_id") or latest.get("manual_title"):
+                if not provider:
+                    raise RuntimeError("没有可用的影视刮削源（请先配置 TMDB Key）")
+                candidates, confidence, _ = _identify_video(latest, provider, settings)
+                if not candidates:
+                    raise RuntimeError(f"「{label}」没有搜到候选，请修改识别名称后重试")
+                best = candidates[0]
+                choice = {"title": best["title"], "year": best["year"],
+                          "external_id": best["id"], "score": best["score"]}
+                with connect() as conn:
+                    conn.execute(
+                        "UPDATE intake_items SET candidate_json=?,choice_json=?,confidence=?,"
+                        "status='identified',error='',updated_at=? WHERE id=?",
+                        (json.dumps(candidates, ensure_ascii=False),
+                         json.dumps(choice, ensure_ascii=False), confidence, _now(), item_id),
+                    )
+            prepared = prepare_scrape_entry(item_id, report=report)
+            media_id = prepared["media_id"]
+            if report:
+                report(done=index, total=total,
+                       message=f"刮削 {index}/{total}：{choice.get('title') or label}")
+            diff = video_scrape.media_detail_diff(
+                media_id, diff_provider(settings, provider), str(choice["external_id"]))
+            def progress(**kwargs):
+                if report and not (cancelled and cancelled()):
+                    report(**kwargs)
+            video_write.apply_scrape(media_id, diff["incoming"], diff["detail"], {
+                "provider": diff.get("provider") or "tmdb",
+                "external_id": str(choice["external_id"]),
+                "selected_fields": None, "images": {},
+                "force_fields": diff.get("locked_fields") or [],
+                "query": label, "score": float(choice.get("score") or 0),
+                "download_images": True, "generate_nfo": True,
+                "progress": progress,
+            })
+            if str(settings.get("auto_organize") or "0").lower() in ("1", "true", "yes", "on"):
+                import video_naming
+                video_naming.auto_organize(media_id)
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE intake_items SET status='confirmed',media_id=?,error='',"
+                    "manual_title=0,updated_at=? WHERE id=?",
+                    (media_id, _now(), item_id),
+                )
+            scraped += 1
+        except BaseException as exc:  # noqa: BLE001 单条失败不打断整批
+            if isinstance(exc, (KeyboardInterrupt, GeneratorExit)):
+                raise
+            failed += 1
+            errors.append(f"{row['name']}：{str(exc)[:140]}")
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE intake_items SET status='failed',error=?,updated_at=? WHERE id=?",
+                    (str(exc)[:160], _now(), item_id),
+                )
+
+    message = (f"批量识别刮削完成：成功 {scraped}，失败 {failed}"
+               + ("；" + "；".join(errors[:3]) if errors else ""))
+    if report:
+        report(done=total, total=total, message=message)
+    return {"done": total, "scraped": scraped, "failed": failed,
+            "errors": errors, "message": message}
+
+
+def diff_provider(settings, provider):
+    """详情接口需要的 provider 名称（优先用全局设置，其次用实例属性）。"""
+    name = str(settings.get("video_provider_order") or "tmdb").split(",")[0].strip()
+    return name or getattr(provider, "name", "tmdb") or "tmdb"
 
 
 # ---------------------------------------------------------------- 清单
@@ -1048,6 +1287,16 @@ def update_item(item_id, payload):
         if key in payload and payload[key] is not None:
             fields.append(f"{key}=?")
             values.append(str(payload[key]))
+    # 用户改过识别名称：标记人工值，避免下次扫描覆盖；同时让旧候选失效。
+    if any(k in payload for k in ("title_guess", "clean_title", "year")):
+        fields.append("manual_title=?")
+        values.append(1)
+    if payload.get("reset_identification"):
+        fields += ["candidate_json=?", "choice_json=?", "confidence=?", "error=?"]
+        values += ["[]", "{}", 0, ""]
+        if "status" not in payload:
+            fields.append("status=?")
+            values.append("pending")
     if "choice" in payload and isinstance(payload["choice"], dict):
         fields.append("choice_json=?")
         values.append(json.dumps(payload["choice"], ensure_ascii=False))
