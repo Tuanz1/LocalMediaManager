@@ -100,6 +100,7 @@ export const api = {
   videoScrapeSearch: (body, options = {}) => request('/api/scrape/video/search', { ...options, method: 'POST', body }),
   videoScrapeDetail: (body) => request('/api/scrape/video/detail', { method: 'POST', body }),
   videoScrapeApply: (body) => request('/api/scrape/video/apply', { method: 'POST', body }),
+  videoProviders: () => request('/api/video/providers/config'),
   tvCompare: (body) => request('/api/scrape/tv/compare', { method: 'POST', body }),
   tvCompareApply: (body) => request('/api/scrape/tv/compare/apply', { method: 'POST', body }),
   videoAutoScrape: (body) => request('/api/scrape/video/auto', { method: 'POST', body }),

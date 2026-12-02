@@ -733,6 +733,44 @@ def tv_regroup(source_id: int | None = None, body: SourceRefIn | None = None):
     return {"task_id": task_id}
 
 
+def _lazy_stream_info(item):
+    """补探单个文件的音轨/字幕轨明细并写回，返回解析后的 dict；失败返回 None。
+
+    只在详情页打开、且该文件还没探测过时调用，成本一次 ffprobe。
+    """
+    from video_scanner import probe_video
+
+    path = item.get("path") or ""
+    if not path or not Path(path).exists():
+        return None
+    settings = get_settings()
+    # 与扫描一致：网盘/网络挂载默认不探，避免整库拉取触发限流。
+    if remote_fs_type(path) and str(settings.get("probe_remote") or "0") != "1":
+        return None
+    probe = probe_video(path)
+    if not probe:
+        return None
+    raw = probe.get("stream_info") or "{}"
+    # 顺手补全其它技术字段（时长/码率等历史上没探过的），一次 ffprobe 不浪费。
+    from video_technical import TECH_FIELDS
+    values = {k: probe[k] for k in TECH_FIELDS if probe.get(k)}
+    if probe.get("duration"):
+        values["duration"] = probe["duration"]
+    values["stream_info"] = raw
+    sets = ", ".join(f"{k}=?" for k in values)
+    with connect() as conn:
+        conn.execute(
+            f"UPDATE movie_files SET {sets}, updated_at=? WHERE id=?",
+            (*values.values(), now(), item.get("id")),
+        )
+        for key in values:
+            item[key] = values[key]
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+
+
 @app.get("/api/media/{media_id}")
 def media_detail(media_id: int):
     with connect() as conn:
@@ -755,6 +793,29 @@ def media_detail(media_id: int):
     for group in ("files", "episodes"):
         for item in data[group]:
             item["subtitles"] = _sidecar_subtitles(item.get("path") or "", dir_cache)
+
+    # 音轨/字幕轨明细：库里存 JSON 字符串，这里解析成结构；stream_probed 标记是否
+    # 已探测过（"{}" 也算已探测，表示文件里既无音轨也无字幕轨）。
+    for group in ("files", "episodes"):
+        for item in data[group]:
+            raw = item.get("stream_info") or ""
+            try:
+                parsed_info = json.loads(raw) if raw else {}
+            except (ValueError, TypeError):
+                parsed_info = {}
+            item["stream_info"] = parsed_info
+            item["stream_probed"] = bool(raw)
+
+    # 电影（一般单文件）首次打开时还没探测过，就地补探一条并写回，免得整屏「未知」。
+    # 只探一条：4K 文件单次 ffprobe 数秒，探多了详情页会明显卡住。
+    if data.get("media_type") == "movie":
+        pending = [f for f in data["files"]
+                   if not f.get("stream_probed") or not f.get("duration")]
+        if pending:
+            info = _lazy_stream_info(pending[0])
+            if info is not None:
+                pending[0]["stream_info"] = info
+                pending[0]["stream_probed"] = True
     with connect() as conn:
         data["images"] = [row_to_dict(r) for r in conn.execute(
             "SELECT * FROM media_images WHERE owner_type='title' AND owner_id=?", (media_id,)
@@ -766,19 +827,17 @@ def media_detail(media_id: int):
     return data
 
 
-# 字幕语言识别：文件名的语言后缀优先，其次常见语言名/代码。
-_SUB_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".sup"}
-_SUB_LANG = [
-    (r"zh[-_.]?(?:hans|cn|sg)|chs|简|sc\b", "简体中文"),
-    (r"zh[-_.]?(?:hant|tw|hk)|cht|繁|tc\b", "繁体中文"),
-    (r"\bchi|chinese|中文", "中文"),
-    (r"\beng?\b|english|英文", "英语"),
-    (r"\bjpn?\b|japanese|日文", "日语"),
-    (r"\bkor?\b|korean|韩文", "韩语"),
-]
+# 字幕识别统一交给 subtitle_lang：文件名后缀 + 文件正文字符集。
+from subtitle_lang import SUBTITLE_EXT as _SUB_EXT, detect as _detect_sub_lang  # noqa: E402
 
 
 _EP_TOKEN = re.compile(r"[Ss](\d{1,3})[\s._-]*[Ee](\d{1,4})")
+# 动画字幕常用「[01]」裸集号，与视频文件名前缀完全不同（不同压制组），
+# 必须能按集号配对，否则《碧蓝之海》这类外挂字幕一律匹配不到。
+_BARE_EP = re.compile(r"[\[\(]\s*0*(\d{1,4})(?:v\d+)?\s*[\]\)]")
+_EP_ONLY = re.compile(r"(?:^|[\s._\-])(?:EP|Episode|第)\s*0*(\d{1,4})(?:集)?(?=$|[\s._\-\]])", re.I)
+# 文件名里的分辨率/年份不能当集号
+_EP_SKIP = {0, 480, 576, 720, 1080, 1440, 2160, 4320}
 
 
 def _ep_token(name):
@@ -787,48 +846,86 @@ def _ep_token(name):
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
-def _sidecar_subtitles(path_str, cache=None):
-    """列出与视频同名（或同集号）的外挂字幕：语言、格式、是否强制/听障。"""
+def _bare_episode(name):
+    """提取 [01] / EP01 / 第01集 这类没有季号的集号。"""
+    text = name or ""
+    for pattern in (_BARE_EP, _EP_ONLY):
+        for match in pattern.finditer(text):
+            value = int(match.group(1))
+            if value in _EP_SKIP or 1900 <= value <= 2099:
+                continue
+            return value
+    return None
+
+
+def _subtitle_entries(folder, cache=None):
+    """收集目录及子目录（外挂字幕/subs/字幕等）里的字幕文件。
+
+    视频与字幕经常被分在不同压制组的目录或专门的「外挂字幕」子目录，
+    因此向下递归两层；缓存按顶层目录去重，避免整部剧重复 listdir。
+    """
+    cache = cache if cache is not None else {}
+    key = str(folder)
+    if key in cache:
+        return cache[key]
+    entries = []
+
+    def walk(base, depth):
+        try:
+            children = list(base.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if child.name.startswith("."):
+                continue
+            if child.is_dir():
+                if depth < 2 and child.name.lower() not in ("extras", "specials", "封面", "海报"):
+                    walk(child, depth + 1)
+            elif child.is_file() and child.suffix.lower() in _SUB_EXT:
+                entries.append(child)
+
+    walk(folder, 0)
+    cache[key] = entries
+    return entries
+
+
+def _subtitle_belongs(video, sub, video_ep, video_bare, video_stem):
+    """判定字幕是否属于该视频：SxxExx > 裸集号 > 同名前缀。"""
+    sub_low = sub.stem.lower()
+    sub_ep = _ep_token(sub_low)
+    sub_bare = _bare_episode(sub_low)
+    if video_ep and sub_ep:
+        return sub_ep == video_ep
+    if video_bare and sub_bare:
+        return sub_bare == video_bare
+    if video_stem and (sub_low.startswith(video_stem) or video_stem.startswith(sub_low)):
+        return True
+    if video_ep or sub_ep or video_bare or sub_bare:
+        return False
+    return False
+
+
+def _sidecar_subtitles(path_str, cache=None, entry_cache=None):
+    """列出与视频对应的外挂字幕：语言、格式、是否强制/听障。"""
     if not path_str:
         return []
     video = Path(path_str)
     folder = video.parent
     cache = cache if cache is not None else {}
-    entries = cache.get(str(folder))
-    if entries is None:
-        try:
-            entries = [p for p in folder.iterdir()
-                       if p.is_file() and p.suffix.lower() in _SUB_EXT]
-        except OSError:
-            entries = []
-        cache[str(folder)] = entries
+    entries = _subtitle_entries(folder, cache)
     stem = video.stem.lower()
     video_ep = _ep_token(stem)
+    video_bare = _bare_episode(stem)
     out = []
     for sub in entries:
-        name = sub.stem
-        low = name.lower()
-        sub_ep = _ep_token(low)
-        # 归属判定：优先比 SxxExx 集号（字幕常用繁体/不同命名），
-        # 无集号时才退回文件名前缀匹配（电影场景）。
-        if video_ep and sub_ep:
-            if sub_ep != video_ep:
-                continue
-        elif video_ep or sub_ep:
-            if not (low.startswith(stem) or stem.startswith(low)):
-                continue
-        elif not (low == stem or low.startswith(stem + ".") or low.startswith(stem + "-")):
+        if not _subtitle_belongs(video, sub, video_ep, video_bare, stem):
             continue
-        tail = low.replace(stem, "", 1) if stem in low else low
-        lang = ""
-        for pattern, label in _SUB_LANG:
-            if re.search(pattern, tail) or re.search(pattern, low):
-                lang = label
-                break
+        low = sub.stem.lower()
         out.append({
             "file": sub.name,
+            "path": str(sub),
             "format": sub.suffix.lower().lstrip("."),
-            "language": lang or "未知",
+            "language": _detect_sub_lang(sub) or "未知",
             "forced": bool(re.search(r"forced|强制", low)),
             "sdh": bool(re.search(r"sdh|听障", low)),
         })
@@ -982,6 +1079,7 @@ class VideoApplyIn(BaseModel):
     generate_nfo: bool | None = None
     as_task: bool = False  # True = 后台任务，返回 task_id 供右下角进度浮层跟踪
     fetch_detail: bool = False  # True = 后端在任务内自行取详情并全量写入；前端选完候选即可确定，不必等详情加载
+    auto_organize: bool = True  # 整理目录里单条刮削/人工比对传 False：只写元数据，文件留到批量整理再迁移
 
 
 class VideoEditIn(BaseModel):
@@ -1116,7 +1214,10 @@ def video_apply(body: VideoApplyIn):
                 message = (
                     f"刮削完成：{fields_n} 个字段、{credits_n} 位演职员、{images_n} 张图片"
                 )
-                organize = _auto_organize_after_scrape(body.media_id)
+                organize = (_auto_organize_after_scrape(body.media_id)
+                            if body.auto_organize else
+                            {"ok": True, "applied": 0, "skipped": True,
+                             "deferred_deletes": 0, "errors": [], "message": "已跳过自动整理"})
                 message += _organize_suffix(organize)
                 report(done=4, message=message)
                 return {"done": 4, "message": message,
@@ -1133,7 +1234,9 @@ def video_apply(body: VideoApplyIn):
             options["images"] = {}
             options["force_fields"] = diff.get("locked_fields") or []
         result = video_write.apply_scrape(body.media_id, incoming, detail, options)
-        organize = _auto_organize_after_scrape(body.media_id)
+        organize = (_auto_organize_after_scrape(body.media_id) if body.auto_organize
+                    else {"ok": True, "applied": 0, "skipped": True,
+                          "deferred_deletes": 0, "errors": [], "message": "已跳过自动整理"})
         if isinstance(result, dict):
             result = {**result, "organize": organize}
         return result

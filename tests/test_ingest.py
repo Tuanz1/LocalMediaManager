@@ -212,7 +212,7 @@ def test_update_item_manual_title_resets_candidates(tmp_path, monkeypatch):
     assert row["clean_title"] == "一周的朋友"
 
 
-def test_prepare_scrape_without_candidate_reports_error(tmp_path, monkeypatch):
+def test_prepare_scrape_without_candidate_allows_manual_match(tmp_path, monkeypatch):
     _isolated_ingest_db(tmp_path, monkeypatch)
     monkeypatch.setattr(ingest, "_identify_video",
                         lambda *args, **kwargs: ([], 0.0, ""))
@@ -221,11 +221,13 @@ def test_prepare_scrape_without_candidate_reports_error(tmp_path, monkeypatch):
     fake_connect = ingest.connect
     with fake_connect() as conn:
         item_id = _add_item(conn, tmp_path, folder, "movie", {})
-    try:
-        ingest.prepare_scrape_entry(item_id)
-        assert False, "没有候选时应报错"
-    except ValueError as exc:
-        assert "候选" in str(exc)
+    # 没有候选也要能打开刮削窗口由用户人工比对，并且不能提前迁移源文件。
+    result = ingest.prepare_scrape_entry(item_id)
+    assert result["media_id"] > 0
+    with fake_connect() as conn:
+        row = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
+    assert row["status"] == "confirmed" and not row["error"]
+    assert (folder / "a.mkv").exists()  # 源文件仍在原目录，未被提前迁移
 
 
 def test_batch_scrape_uses_manual_name(tmp_path, monkeypatch):
@@ -270,3 +272,222 @@ def test_batch_scrape_uses_manual_name(tmp_path, monkeypatch):
         row = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
     assert row["status"] == "confirmed" and row["media_id"] == 42
     assert json.loads(row["choice_json"])["external_id"] == "999"
+
+
+def test_split_movie_unit_creates_one_entry_per_video(tmp_path, monkeypatch):
+    """钢铁侠 1/2/3 被人工指定为电影时，应生成 3 个可分别刮削的电影条目。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "钢铁侠 Iron Man 1 3 (2008)"
+    for i in (1, 2, 3):
+        _touch(folder / f"钢铁侠 {i}.mkv", 32)
+        _touch(folder / f"钢铁侠 {i}.ass", 8)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "mtime,updated_at) VALUES(?,?,?,'tv','pending','钢铁侠',0,'')",
+            (str(tmp_path), str(folder), folder.name),
+        ).lastrowid
+    result = ingest.update_item(item_id, {"kind": "movie", "status": "pending"})
+
+    assert len(result["split"]["created"]) == 3
+    with fake_connect() as conn:
+        parent = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
+        children = conn.execute(
+            "SELECT * FROM intake_items WHERE parent_id=? ORDER BY id", (item_id,)).fetchall()
+    assert parent["status"] == "skipped"
+    assert [c["clean_title"] for c in children] == ["钢铁侠 1", "钢铁侠 2", "钢铁侠 3"]
+    assert all(c["kind"] == "movie" and c["video_count"] == 1 for c in children)
+    assert "拆分为 3 个电影条目" in parent["reason"]
+
+
+def test_split_single_video_movie_is_noop(tmp_path, monkeypatch):
+    """单部电影不应被拆分。"""
+    _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "飞屋环游记 (2009)"
+    _touch(folder / "飞屋环游记 (2009).mkv")
+    with ingest.connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,"
+            "mtime,updated_at) VALUES(?,?,?,'movie','pending',0,'')",
+            (str(tmp_path), str(folder), folder.name),
+        ).lastrowid
+    result = ingest.update_item(item_id, {"kind": "movie"})
+    assert result["split"]["created"] == []
+
+
+def test_batch_scrape_expands_movie_collection(tmp_path, monkeypatch):
+    """批量识别时勾选的是多视频合集，也要展开成多部影片分别刮削。"""
+    import json
+
+    import video_providers
+    import video_scrape
+    import video_write
+
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "钢铁侠"
+    for i in (1, 2, 3):
+        _touch(folder / f"钢铁侠 {i}.mkv", 32)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "mtime,updated_at) VALUES(?,?,?,'movie','pending','钢铁侠',0,'')",
+            (str(tmp_path), str(folder), folder.name),
+        ).lastrowid
+
+    monkeypatch.setattr(video_providers, "active_provider", lambda settings=None: object())
+    monkeypatch.setattr(ingest, "_identify_video",
+                        lambda unit, provider, settings: ([{"id": "1", "title": "钢铁侠", "year": "2008", "score": 90}], 0.9, ""))
+    monkeypatch.setattr(ingest, "_register_intake_media", lambda *a, **k: 99)
+    monkeypatch.setattr(video_scrape, "media_detail_diff",
+                        lambda mid, provider, eid: {"incoming": {}, "detail": {}, "provider": "tmdb", "locked_fields": []})
+    monkeypatch.setattr(video_write, "apply_scrape",
+                        lambda mid, incoming, detail, options: {"fields_written": []})
+
+    result = ingest.batch_scrape_intake([item_id])
+    assert result["scraped"] == 3 and result["failed"] == 0
+    with fake_connect() as conn:
+        children = conn.execute("SELECT status FROM intake_items WHERE parent_id=?", (item_id,)).fetchall()
+    assert [c["status"] for c in children] == ["confirmed"] * 3
+
+
+def test_classify_mp4_as_video_not_audio(tmp_path):
+    """.mp4 同时存在于音频/视频扩展名表，下载目录里必须按视频归类。"""
+    unit = tmp_path / "狼与香辛料 系列"
+    for i in range(1, 4):
+        _touch(unit / f"狼与香辛料 - S01E{i:02d}.mp4", 32)
+    stats = ingest._unit_files(unit)
+    assert stats["video"] == 3 and stats["audio"] == 0
+    assert ingest.classify_unit(unit)["kind"] == "tv"
+
+    movie = tmp_path / "复仇者联盟 (2012)"
+    _touch(movie / "复仇者联盟 (2012).mp4", 32)
+    assert ingest.classify_unit(movie)["kind"] == "movie"
+
+
+def test_scraped_item_is_excluded_from_migration_and_rescan(tmp_path, monkeypatch):
+    """刮削成功后的条目留在「已完成」，不会被再次迁移或重扫回待办。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "飞屋环游记 (2009)"
+    _touch(folder / "飞屋环游记 (2009).mkv", 64)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "mtime,updated_at) VALUES(?,?,?,'movie','confirmed','飞屋环游记',0,'')",
+            (str(tmp_path), str(folder), folder.name),
+        ).lastrowid
+
+    ingest.update_item(item_id, {"status": "scraped"})
+    with fake_connect() as conn:
+        assert row_status(conn, item_id) == "scraped"
+    assert ingest.apply_intake([item_id])["moved"] == 0
+    assert ingest.batch_scrape_intake([item_id])["done"] == 0
+
+    with fake_connect() as conn:
+        conn.execute("UPDATE intake_items SET mtime=? WHERE id=?",
+                     (folder.stat().st_mtime, item_id))
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        assert row_status(conn, item_id) == "scraped"
+
+
+def row_status(conn, item_id):
+    return conn.execute("SELECT status FROM intake_items WHERE id=?", (item_id,)).fetchone()["status"]
+
+
+def test_scan_repairs_legacy_mp4_audio_stats(tmp_path, monkeypatch):
+    """旧库里 mp4 被计成音频的已迁移条目，扫描时按目标目录修正统计。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    target = tmp_path / "节目" / "狼与香辛料 系列"
+    for i in range(1, 4):
+        _touch(target / f"S01E{i:02d}.mp4", 32)
+    with fake_connect() as conn:
+        conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,video_count,"
+            "audio_count,file_count,target_name,reason,mtime,updated_at) "
+            "VALUES(?,?,?,'tv','moved',0,3,3,?,'目录内只有音频文件（3 个）',0,'')",
+            (str(tmp_path), str(tmp_path / "狼与香辛料 系列"), "狼与香辛料 系列",
+             str(target)),
+        )
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        row = conn.execute("SELECT * FROM intake_items WHERE target_name=?", (str(target),)).fetchone()
+    assert row["video_count"] == 3 and row["audio_count"] == 0
+    assert row["status"] == "moved" and "mp4" in row["reason"]
+
+
+def test_update_item_backfills_manual_match(tmp_path, monkeypatch):
+    """人工比对后的候选与最终选择要写回条目，覆盖最初自动预刮削的结果。"""
+    import json
+
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "长得像某片的资源"
+    _touch(folder / "a.mkv")
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,candidate_json,"
+            "mtime,updated_at) VALUES(?,?,?,'movie','identified',?,0,'')",
+            (str(tmp_path), str(folder), folder.name,
+             json.dumps([{"id": "1", "title": "自动猜错"}], ensure_ascii=False)),
+        ).lastrowid
+    ingest.update_item(item_id, {
+        "candidates": [{"external_id": "999", "title": "人工找到的片", "year": "2010",
+                        "score": 88, "poster_url": "http://poster/999.jpg"}],
+        "choice": {"title": "人工找到的片", "year": "2010", "external_id": "999", "score": 88},
+        "confidence": 0.88, "status": "confirmed",
+    })
+    with fake_connect() as conn:
+        row = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
+    assert json.loads(row["candidate_json"])[0]["id"] == "999"
+    assert json.loads(row["candidate_json"])[0]["poster"] == "http://poster/999.jpg"
+    assert json.loads(row["choice_json"])["external_id"] == "999"
+    assert row["confidence"] == 0.88 and row["status"] == "confirmed"
+
+
+def test_migration_relinks_media_from_download_root(tmp_path, monkeypatch):
+    """单条刮削登记在原路径，批量迁移后媒体路径必须重挂到新目录。"""
+    import json
+
+    _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "钢铁侠 1"
+    video = folder / "钢铁侠 1.mkv"
+    _touch(video, 64)
+    with ingest.connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "choice_json,mtime,updated_at) VALUES(?,?,?,'movie','confirmed','钢铁侠 1',?,0,'')",
+            (str(tmp_path), str(folder), folder.name,
+             json.dumps({"title": "钢铁侠", "year": "2008", "external_id": "1726"},
+                        ensure_ascii=False)),
+        ).lastrowid
+    prepared = ingest.prepare_scrape_entry(item_id)
+    media_id = prepared["media_id"]
+    with ingest.connect() as conn:
+        before = conn.execute("SELECT path FROM movie_files WHERE title_id=?", (media_id,)).fetchone()["path"]
+    assert before == str(video)
+
+    result = ingest.apply_intake([item_id])
+    assert result["failed"] == 0, result["errors"]
+    with ingest.connect() as conn:
+        after = conn.execute("SELECT path,rel_path FROM movie_files WHERE title_id=?", (media_id,)).fetchone()
+        key = conn.execute("SELECT media_key FROM media_titles WHERE id=?", (media_id,)).fetchone()["media_key"]
+    assert Path(after["path"]).exists()
+    assert after["path"] != before
+    assert after["rel_path"] in key
+
+
+def test_scan_skips_empty_shell_directory(tmp_path, monkeypatch):
+    """多部影片分别归集后留下的空目录不应重新出现在待办清单。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    shell = tmp_path / "钢铁侠 三部曲"
+    shell.mkdir()
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,mtime,updated_at) "
+            "VALUES(?,?,?,'unknown','pending',?, '')",
+            (str(tmp_path), str(shell), shell.name, shell.stat().st_mtime),
+        ).lastrowid
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        row = conn.execute("SELECT status,reason FROM intake_items WHERE id=?", (item_id,)).fetchone()
+    assert row["status"] == "skipped"
+    assert "空目录" in row["reason"]

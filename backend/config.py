@@ -25,7 +25,7 @@ VIDEO_EXTENSIONS = {
 FFPROBE_BIN = DATA_DIR / "bin" / "ffprobe"
 
 DEFAULT_SETTINGS = {
-    "theme": "system",
+    "theme": "dark",
     "scraper_provider": "netease",
     "netease_cookie": "",
     # Emby 官方推荐：Artist/Album/曲目号 - 歌曲名（Emby 完全依赖内嵌标签，

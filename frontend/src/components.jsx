@@ -53,10 +53,39 @@ export function applyTheme(mode) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
 }
 
+// Dialog 栈：同时打开多个弹窗时，只有最上层响应 Esc，关闭后焦点回到触发元素。
+const dialogStack = []
 export function Modal({ title, onClose, children, wide = false, className = '' }) {
+  const boxRef = useRef(null)
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+  useEffect(() => {
+    const token = Symbol('dialog')
+    const previous = document.activeElement
+    dialogStack.push(token)
+    const oldOverflow = document.body.style.overflow
+    if (dialogStack.length === 1) document.body.style.overflow = 'hidden'
+    const onKey = (e) => {
+      if (e.key === 'Escape' && dialogStack[dialogStack.length - 1] === token) {
+        e.stopPropagation()
+        closeRef.current?.()
+      }
+    }
+    document.addEventListener('keydown', onKey)
+    const first = boxRef.current?.querySelector('input:not([type="hidden"]), select, textarea, button')
+    first?.focus({ preventScroll: true })
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      const at = dialogStack.indexOf(token)
+      if (at >= 0) dialogStack.splice(at, 1)
+      if (!dialogStack.length) document.body.style.overflow = oldOverflow
+      if (previous?.isConnected) previous.focus({ preventScroll: true })
+    }
+  }, [])
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className={`modal ${wide ? 'wide' : ''} ${className}`} onMouseDown={(e) => e.stopPropagation()}>
+      <div ref={boxRef} role="dialog" aria-modal="true" aria-label={typeof title === 'string' ? title : undefined}
+        className={`modal ${wide ? 'wide' : ''} ${className}`} onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <h2>{title}</h2>
           <button className="icon-btn" onClick={onClose} aria-label="关闭">×</button>
@@ -67,7 +96,7 @@ export function Modal({ title, onClose, children, wide = false, className = '' }
   )
 }
 
-export function TaskPanel({ taskId, onDone }) {
+export function TaskPanel({ taskId, onDone, compact = false }) {
   const [task, setTask] = useState(null)
   const [notified, setNotified] = useState(false)
   useEffect(() => {
@@ -90,18 +119,30 @@ export function TaskPanel({ taskId, onDone }) {
     return () => { alive = false }
   }, [taskId])
   return (
-    <div className="task-panel">
+    <div className={`task-panel${compact ? ' compact' : ''}`}>
       <div className="task-line">
         <span className={`status ${task?.status || 'running'}`}>{task?.status || '启动中'}</span>
-        <span>{task?.message || '正在处理…'}</span>
+        <span className="task-message">{task?.message || '正在处理…'}</span>
+        {compact && !!task?.errors?.length && (
+          <span className="task-error-count">失败 {task.errors.length}</span>
+        )}
       </div>
-      <div className="progress"><div style={{ width: `${task?.total ? (task.done / task.total) * 100 : 100}%` }} /></div>
-      <div className="muted small">{task?.done || 0} / {task?.total || 0}</div>
-      {!!task?.errors?.length && (
-        <ul className="error-list">{task.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
-      )}
-      {task && !['done', 'failed', 'cancelled'].includes(task.status) && (
-        <button className="btn subtle" onClick={() => api.cancelTask(taskId)}>取消任务</button>
+      <div className={`progress${task?.total ? '' : ' indeterminate'}`}>
+        <div style={task?.total ? { width: `${Math.min(100, ((task.done || 0) / task.total) * 100)}%` } : undefined} />
+      </div>
+      {!compact && (
+        <>
+          <div className="muted small">
+            {task?.total ? `${task.done || 0} / ${task.total}` : (task?.status === 'done' ? '已完成' : '正在计算进度…')}
+            {!!task?.errors?.length && <span className="task-error-count"> · 失败 {task.errors.length}</span>}
+          </div>
+          {!!task?.errors?.length && (
+            <ul className="error-list">{task.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
+          )}
+          {task && !['done', 'failed', 'cancelled'].includes(task.status) && (
+            <button className="btn subtle" onClick={() => api.cancelTask(taskId)}>取消任务</button>
+          )}
+        </>
       )}
     </div>
   )
@@ -1553,7 +1594,7 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
                   { value: 'dark', label: '深色', icon: '☾' },
                   { value: 'system', label: '随系统', icon: '◐' },
                 ].map((t) => (
-                  <button key={t.value} type="button" className={`theme-option${(form.theme || 'system') === t.value ? ' active' : ''}`} onClick={() => {
+                  <button key={t.value} type="button" className={`theme-option${(form.theme || 'dark') === t.value ? ' active' : ''}`} onClick={() => {
                     setForm({ ...form, theme: t.value }); onThemeChange?.(t.value)
                   }}>
                     <span className="theme-option-icon">{t.icon}</span><span>{t.label}</span>
@@ -1961,7 +2002,7 @@ export function TvNodeDetail({ node, onBack, onOpenShow, onOpenEpisode, refreshK
             <label><span>集数</span><input readOnly value={episodes.length || data.episode_count || 0} /></label>
           </div>
           <div className="section-head">简介</div>
-          <p className="muted small">{data.overview || '暂无简介'}</p>
+          <p className="muted small overview-clamp">{data.overview || '暂无简介'}</p>
           <div className="section-head">本季分集（{episodes.length}）</div>
           <div className="tv-ep-list">
             {episodes.map((ep, idx) => (
@@ -2018,7 +2059,7 @@ export function TvNodeDetail({ node, onBack, onOpenShow, onOpenEpisode, refreshK
           <label><span>NFO</span><input readOnly value={data.has_nfo ? '有' : '无'} /></label>
         </div>
         <div className="section-head">简介</div>
-        <p className="muted small">{data.overview || '暂无简介'}</p>
+        <p className="muted small overview-clamp">{data.overview || '暂无简介'}</p>
         <div className="section-head">文件</div>
         <div className="file-info">
           <div><span>路径</span><b>{data.rel_path || data.path || '-'}</b></div>
@@ -2092,7 +2133,8 @@ export function VideoBatchModal({ ids, onClose, onDone }) {
 }
 
 // 影视刮削弹窗（M2）：搜索候选 → 差异确认 → 写入
-export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved, onClose, onDone, onCompare }) {
+export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved, onClose, onDone, onCompare,
+  onScraped, deferOrganize = false }) {
   const [query, setQuery] = useState(media.title || '')
   const [result, setResult] = useState(null)
   const [diff, setDiff] = useState(null)
@@ -2108,6 +2150,11 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
   const [busy, setBusy] = useState(false)
   const [searching, setSearching] = useState(false)
   const [msg, setMsg] = useState('')
+  const [msgError, setMsgError] = useState(false)
+  // 刮削源切换弹窗：后端只暴露已注册 provider，IMDb 仅用于评分增强。
+  const [provider, setProvider] = useState('tmdb')
+  const [providerOpen, setProviderOpen] = useState(false)
+  const [providerConfig, setProviderConfig] = useState(null)
   // Only the newest search/pick may update state; stale responses are dropped
   // so switching candidates never shows the previously selected item's detail.
   const reqRef = useRef(0)
@@ -2131,17 +2178,21 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
     })
   }
 
-  const doSearch = async (q) => {
+  useEffect(() => {
+    api.videoProviders().then(setProviderConfig).catch(() => setProviderConfig(null))
+  }, [])
+
+  const doSearch = async (q, withProvider = provider) => {
     // 旧搜索直接中止，旧的详情请求也一并失效；界面只认最新一次搜索。
     if (searchAbortRef.current) searchAbortRef.current.abort()
     const controller = new AbortController()
     searchAbortRef.current = controller
     // 注意：同一次操作里只递增一次 reqRef，否则旧响应可能因 reqId 巧合相等而混入。
     const reqId = ++reqRef.current
-    setBusy(true); setSearching(true); setMsg('')
+    setBusy(true); setSearching(true); setMsg(''); setMsgError(false)
     try {
       const res = await api.videoScrapeSearch(
-        { media_id: media.id, query: q || '' },
+        { media_id: media.id, query: q || '', provider: withProvider },
         { signal: controller.signal },
       )
       if (reqId !== reqRef.current) return
@@ -2152,7 +2203,7 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
       if (res.is_mock) setMsg('当前未配置 TMDB API Key，正在使用离线示例数据演示流程。可在设置中填入 Key 刮削真实元数据。')
     } catch (e) {
       if (e?.name === 'AbortError' || controller.signal.aborted) return
-      if (reqId === reqRef.current) setMsg(e.message)
+      if (reqId === reqRef.current) { setMsg(e.message); setMsgError(true) }
     } finally {
       if (reqId === reqRef.current) { setBusy(false); setSearching(false) }
     }
@@ -2199,6 +2250,19 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
         download_images: wantImages, generate_nfo: wantNfo,
         query: query || result.query, score: selected.score || 0,
         as_task: true,
+        // 从整理目录进来时只写元数据，不改名/迁移；文件留给「执行迁移」。
+        auto_organize: !deferOrganize,
+      })
+      // 人工比对/改选的候选回填到整理条目，返回清单后显示用户最终确认的结果。
+      onScraped?.({
+        candidates: result?.candidates || [],
+        choice: {
+          title: selected.title || '', year: selected.year || '',
+          external_id: selected.external_id, score: selected.score || 0,
+          poster: selected.poster_url || selected.poster || '',
+        },
+        confidence: (selected.score || 0) / 100,
+        status: 'confirmed',
       })
       // 写入转入后台任务：立即关闭刮削页面，进度交给页面底部任务中心。
       if (res?.task_id) onStarted?.(res.task_id)
@@ -2224,6 +2288,14 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
     } catch (e) { setMsg(e.message) }
   }
 
+  const chooseProvider = async (name) => {
+    setProviderOpen(false)
+    if (name === provider) return
+    setProvider(name)
+    setResult(null); setSelected(null); setDiff(null)
+    await doSearch(query, name)
+  }
+
   const detail = diff?.detail || {}
   const credits = detail.credits || {}
   const cast = credits.cast || []
@@ -2241,17 +2313,24 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
 
   return (
     <Modal title={`搜索${media.media_type === 'tv' ? '节目' : '电影'} · ${media.title}`} onClose={onClose} wide className="scrape-modal">
-      {busy && <p className="muted small">处理中…</p>}
-      {msg && <p className="hint-text">{msg}</p>}
+      {busy && !searching && <p className="muted small">处理中…</p>}
+      {msg && (msgError ? (
+        <div className="state-block error-state" role="alert">
+          <span>{msg}</span>
+          <button className="btn subtle small-btn" onClick={() => doSearch(query)}>重试搜索</button>
+        </div>
+      ) : <p className="hint-text">{msg}</p>)}
 
       <div className="tmm-source">
         <span>{(media.sample_path || media.media_key || '').replace(/^(movie|tv):/, '')}</span>
       </div>
 
       <div className="tmm-searchbar">
-        <select value={result?.provider || 'tmdb'} disabled title="刮削器">
-          <option value="tmdb">themoviedb.org</option>
-        </select>
+        <button type="button" className="provider-trigger" title="查看刮削源"
+          onClick={() => setProviderOpen(true)}>
+          <BrandIcon name={provider} alt="" fallback={<span className="rating-platform-text">{provider.toUpperCase()}</span>} />
+          <span>{provider === 'mock' ? '离线示例' : provider.toUpperCase()}</span>
+        </button>
         <input className="grow" value={query} placeholder="输入片名搜索"
           onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && doSearch(query)} />
         <select disabled title="语言">
@@ -2265,16 +2344,26 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
           <table className="tmm-table">
             <thead><tr><th className="tmm-check-col"></th><th>搜索结果</th><th>年份</th><th>数据库编号</th></tr></thead>
             <tbody>
-              {(result?.candidates || []).map((c, i) => {
+              {searching && [0, 1, 2].map((i) => (
+                <tr key={`sk-${i}`} className="skeleton-row">
+                  <td className="tmm-check-col"><span className="skeleton sk-check" /></td>
+                  <td><span className="skeleton sk-title" /></td>
+                  <td><span className="skeleton sk-year" /></td>
+                  <td><span className="skeleton sk-id" /></td>
+                </tr>
+              ))}
+              {!searching && (result?.candidates || []).map((c, i) => {
                 const isActive = selected?.external_id === c.external_id
+                const score = Math.round(c.score || 0)
+                const level = score >= 80 ? 'good' : score >= 50 ? 'mid' : 'low'
                 return (
                   <tr key={i} className={isActive ? 'active' : ''} onClick={() => pickCandidate(c)}>
                     <td className="tmm-check-col">
                       <input type="checkbox" checked={isActive}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={() => pickCandidate(c)} />
+                        onChange={() => pickCandidate(c)} aria-label={`选择候选 ${c.title}`} />
                     </td>
-                    <td>{c.title} <span className="tmm-score">{Math.round(c.score)}</span></td>
+                    <td>{c.title} <span className={`confidence-badge ${level}`} title="匹配置信度">{score}%</span></td>
                     <td>{c.year || '-'}</td>
                     <td>{c.external_id}</td>
                   </tr>
@@ -2282,7 +2371,13 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
               })}
             </tbody>
           </table>
-          {/* 始终保留候选表格骨架：无结果时只显示空表，不额外提示。 */}
+          {!searching && !msgError && result && !(result.candidates || []).length && (
+            <div className="state-block empty-state">
+              <strong>没有找到候选</strong>
+              <span>换个片名或去掉括号里的版本信息后再搜一次。</span>
+              <button className="btn subtle small-btn" onClick={() => doSearch(query)}>重新搜索</button>
+            </div>
+          )}
         </div>
 
         <div className="tmm-detail">
@@ -2383,6 +2478,29 @@ export function VideoScrapeModal({ media, settings = {}, onStarted, onPrefsSaved
         <button className="btn subtle" onClick={onClose}>取消</button>
         <button className="btn" title="选中后立即在后台刮削全部内容，进度见任务中心" disabled={!selected} onClick={doApply}>确定</button>
       </div>
+
+      {providerOpen && (
+        <Modal title="刮削源" onClose={() => setProviderOpen(false)}>
+          <p className="muted small">影视元数据统一由 TMDB 提供；IMDb 仅用于评分增强，不作为独立搜索来源。</p>
+          <div className="provider-list">
+            {[
+              { id: 'tmdb', name: 'The Movie Database', desc: '影片/剧集、演员、海报与剧照',
+                status: providerConfig?.tmdb_configured ? '已配置 API Key' : '未配置 Key（使用离线示例）' },
+            ].map((p) => (
+              <button key={p.id} className={`provider-option${provider === p.id ? ' active' : ''}`}
+                onClick={() => chooseProvider(p.id)}>
+                <BrandIcon name={p.id} alt="" fallback={<span className="rating-platform-text">{p.id.toUpperCase()}</span>} />
+                <span className="provider-option-body">
+                  <strong>{p.name}</strong>
+                  <small>{p.desc}</small>
+                  <small className="muted">{p.status}</small>
+                </span>
+                {provider === p.id && <span className="provider-current">当前</span>}
+              </button>
+            ))}
+          </div>
+        </Modal>
+      )}
     </Modal>
   )
 }
@@ -2687,10 +2805,10 @@ function ingestSize(bytes) {
 const INGEST_KIND_LABEL = { movie: '电影', tv: '节目', music: '音乐', unknown: '待确认' }
 const INGEST_STATUS_LABEL = {
   pending: '待识别', identified: '已识别', confirmed: '已确认', moved: '已迁移',
-  skipped: '已跳过', incomplete: '下载未完成', failed: '失败',
+  scraped: '已刮削', skipped: '已跳过', incomplete: '下载未完成', failed: '失败',
 }
 
-export function IngestModal({ onClose, startTask, onScrape }) {
+export function IngestModal({ onClose, startTask, onScrape, scrollStateRef, refreshTick = 0 }) {
   const [data, setData] = useState(null)
   const [selected, setSelected] = useState({})
   const [busy, setBusy] = useState('')
@@ -2701,11 +2819,16 @@ export function IngestModal({ onClose, startTask, onScrape }) {
   const [dirInput, setDirInput] = useState('')
   const [cats, setCats] = useState({ movie: '电影', tv: '节目', music: '音乐' })
   const [nameDraft, setNameDraft] = useState({})
+  const [listQuery, setListQuery] = useState('')
+  const [loadError, setLoadError] = useState('')
   const pollRef = useRef(null)
+  const listRef = useRef(null)
+  const restoredScrollRef = useRef(false)
 
   const load = async () => {
     try {
       const res = await api.ingestItems()
+      setLoadError('')
       setData(res)
       setCats(res.config?.categories || cats)
       // 默认为「已识别/待识别且有把握」的条目打勾，高置信批量通过
@@ -2718,10 +2841,39 @@ export function IngestModal({ onClose, startTask, onScrape }) {
         }
         return next
       })
-    } catch (e) { setMsg(e.message) }
+    } catch (e) { setLoadError(e.message); setMsgError(true); setMsg(e.message) }
   }
 
   useEffect(() => { load(); return () => clearInterval(pollRef.current) }, [])
+
+  // 去刮削时弹窗会卸载，离开前记下滚动位置；回来后数据加载完再按原位置恢复。
+  useEffect(() => () => {
+    const list = listRef.current
+    if (!list || !scrollStateRef) return
+    scrollStateRef.current = {
+      listTop: list.scrollTop,
+      bodyTop: list.closest('.modal-body')?.scrollTop || 0,
+    }
+  }, [scrollStateRef])
+
+  useEffect(() => {
+    if (!data || restoredScrollRef.current || !scrollStateRef?.current) return
+    restoredScrollRef.current = true
+    const { listTop, bodyTop } = scrollStateRef.current
+    requestAnimationFrame(() => {
+      const list = listRef.current
+      if (!list) return
+      if (bodyTop) list.closest('.modal-body')?.scrollTo({ top: bodyTop })
+      if (listTop) list.scrollTo({ top: listTop })
+    })
+  }, [data, scrollStateRef])
+
+  // 后台任务结束（包括从整理目录发起的刮削）后同步刷新清单，移除已完成条目。
+  const firstRefreshRef = useRef(true)
+  useEffect(() => {
+    if (firstRefreshRef.current) { firstRefreshRef.current = false; return }
+    load()
+  }, [refreshTick])
 
   const pollUntilIdle = (label, taskId) => {
     setBusy(label)
@@ -2823,13 +2975,21 @@ export function IngestModal({ onClose, startTask, onScrape }) {
   }
 
   const items = data?.items || []
-  const chosenIds = items.filter((i) => selected[i.id]).map((i) => i.id)
+  const doneStatuses = ['moved', 'skipped', 'scraped', 'incomplete']
+  const chosenIds = items.filter((i) => selected[i.id] && !doneStatuses.includes(i.status))
+    .map((i) => i.id)
   const needsIdentify = items.some((i) => ['movie', 'tv'].includes(i.kind)
-    && !['moved', 'skipped', 'incomplete'].includes(i.status))
+    && !doneStatuses.includes(i.status))
 
   const updateItem = async (id, body) => {
     try {
-      await api.ingestUpdateItem(id, body)
+      const res = await api.ingestUpdateItem(id, body)
+      // 多视频合集被改成「电影」时，后端会拆成多个单片条目，直接刷新清单。
+      if (res?.split?.created?.length) {
+        setMsg(res.split.message || `已拆分为 ${res.split.created.length} 个电影条目`)
+        load()
+        return
+      }
       setData((d) => ({
         ...d,
         items: (d.items || []).map((i) => (i.id === id ? { ...i, ...body, choice: body.choice || i.choice } : i)),
@@ -2855,7 +3015,11 @@ export function IngestModal({ onClose, startTask, onScrape }) {
         } : i)),
       }))
       setMsg(`识别名称已改为「${value}」，点「批量识别」按新名字搜索并刮削`)
-    } catch (e) { setMsgError(true); setMsg(e.message) }
+    } catch (e) {
+      setMsgError(true); setMsg(e.message)
+      // 乐观更新失败：把输入框回滚到后端仍保存的旧名称。
+      setNameDraft((d) => ({ ...d, [item.id]: current }))
+    }
   }
 
   const chooseCandidate = (item, cand) => {
@@ -2866,19 +3030,36 @@ export function IngestModal({ onClose, startTask, onScrape }) {
   }
 
   const skip = async (ids) => {
+    let before = null
+    setData((d) => {
+      if (!d) return d
+      before = d.items
+      return { ...d, items: d.items.map((i) => ids.includes(i.id) ? { ...i, status: 'skipped' } : i) }
+    })
     try {
       await api.ingestSkip(ids)
       setMsg(`已跳过 ${ids.length} 项`)
+      setSelected((s) => {
+        const next = { ...s }; ids.forEach((id) => { delete next[id] }); return next
+      })
       load()
-    } catch (e) { setMsg(e.message) }
+    } catch (e) {
+      if (before) setData((d) => (d ? { ...d, items: before } : d))
+      setMsgError(true); setMsg(e.message)
+    }
   }
 
+  const q = listQuery.trim().toLowerCase()
+  const visibleItems = q
+    ? items.filter((i) => [i.name, i.path, i.clean_title, i.title_guess]
+      .some((v) => String(v || '').toLowerCase().includes(q)))
+    : items
   const groups = [
     { kind: 'tv', title: '节目' },
     { kind: 'movie', title: '电影' },
     { kind: 'music', title: '音乐' },
     { kind: 'unknown', title: '待确认' },
-  ].map((g) => ({ ...g, rows: items.filter((i) => i.kind === g.kind && i.status !== 'moved' && i.status !== 'skipped') }))
+  ].map((g) => ({ ...g, rows: visibleItems.filter((i) => i.kind === g.kind && !doneStatuses.includes(i.status)) }))
     .filter((g) => g.rows.length)
 
   const counts = data?.counts || {}
@@ -2903,6 +3084,11 @@ export function IngestModal({ onClose, startTask, onScrape }) {
             </span>
           ))}
           {!(data?.config?.dirs || []).length && <span className="muted small">还没有配置下载目录</span>}
+        </div>
+        <div className="ingest-filter">
+          <input className="input" placeholder="筛选条目名称 / 路径" value={listQuery}
+            onChange={(e) => setListQuery(e.target.value)} aria-label="筛选整理条目" />
+          {!!listQuery && <button className="icon-btn" title="清除筛选" onClick={() => setListQuery('')}>×</button>}
         </div>
         <div className="ingest-actions">
           <button className="btn subtle small-btn" onClick={() => setShowConfig((v) => !v)}>
@@ -2956,14 +3142,53 @@ export function IngestModal({ onClose, startTask, onScrape }) {
       )}
 
       {(busy || msg) && (
-        <p className={`ingest-msg${msgError ? ' error' : ''}`}>
-          {busy ? `${busy}中…${progress ? ` · ${progress}` : ''}` : msg}
-        </p>
+        <div className={`ingest-msg${msgError ? ' error' : ''}`} role={msgError ? 'alert' : 'status'}>
+          <span>{busy ? `${busy}中…${progress ? ` · ${progress}` : ''}` : msg}</span>
+          {busy && (() => {
+            const m = progress.match(/(\d+)\s*\/\s*(\d+)/)
+            const pct = m && Number(m[2]) ? Math.min(100, (Number(m[1]) / Number(m[2])) * 100) : null
+            return <div className={`ingest-progress${pct === null ? ' indeterminate' : ''}`}>
+              <div style={pct === null ? undefined : { width: `${pct}%` }} />
+            </div>
+          })()}
+          {!busy && msgError && <button className="btn subtle small-btn" onClick={load}>重新加载</button>}
+        </div>
       )}
 
-      <div className="ingest-list">
-        {!items.length && (
-          <p className="empty">还没有待整理的内容。配置下载目录后点「扫描下载目录」。</p>
+      {chosenIds.length > 0 && (
+        <div className="ingest-batch-bar">
+          <span>已选 <strong>{chosenIds.length}</strong> 项</span>
+          <button className="btn subtle small-btn" onClick={() => skip(chosenIds)}>跳过选中</button>
+          <button className="btn subtle small-btn" onClick={() => setSelected({})}>取消选择</button>
+          <small className="muted">执行迁移会移动并重命名文件，请确认清单后再执行</small>
+        </div>
+      )}
+
+      <div className="ingest-list" ref={listRef}>
+        {!data && [0, 1, 2, 3].map((i) => (
+          <div key={i} className="ingest-skeleton-row">
+            <span className="skeleton sk-check" />
+            <span className="skeleton sk-title" />
+            <span className="skeleton sk-year" />
+          </div>
+        ))}
+        {data && loadError && (
+          <div className="state-block error-state" role="alert">
+            <span>整理清单加载失败：{loadError}</span>
+            <button className="btn subtle small-btn" onClick={load}>重试</button>
+          </div>
+        )}
+        {data && !loadError && !items.length && (
+          <div className="state-block empty-state">
+            <strong>还没有待整理的内容</strong>
+            <span>配置下载目录后点「扫描下载目录」，先识别再确认迁移。</span>
+          </div>
+        )}
+        {data && !loadError && items.length && !visibleItems.length && (
+          <div className="state-block empty-state">
+            <strong>没有符合「{listQuery}」的条目</strong>
+            <button className="btn subtle small-btn" onClick={() => setListQuery('')}>清除筛选</button>
+          </div>
         )}
         {groups.map((group) => (
           <div key={group.kind} className="ingest-group">
@@ -2973,31 +3198,34 @@ export function IngestModal({ onClose, startTask, onScrape }) {
             </div>
             {group.rows.map((item) => {
               const choice = item.choice || {}
+              const candidates = item.candidates || []
+              // 展示用户当前选中的候选（人工比对回填后不一定是第一个），其余作为备选。
+              const topCand = candidates.find((c) => String(choice.external_id || '') === String(c.id)) || candidates[0]
+              // 音乐候选没有「最可能」卡片，全部列出；影视只列当前候选之外的备选。
+              const alternates = ['music', 'unknown'].includes(item.kind)
+                ? candidates.slice(0, 3)
+                : candidates.filter((c) => c !== topCand).slice(0, 3)
+              const scraped = !!item.media_scraped && item.status !== 'scraped'
+              const statusText = `${INGEST_STATUS_LABEL[item.status] || item.status}${scraped ? ' · 已刮削' : ''}`
               return (
                 <div key={item.id} className={`ingest-row${item.status === 'incomplete' || item.status === 'failed' ? ' dim' : ''}`}>
                   <input type="checkbox" checked={!!selected[item.id]} disabled={item.status === 'incomplete'}
                     onChange={() => setSelected((s) => ({ ...s, [item.id]: !s[item.id] }))} />
                   <div className="ingest-main">
                     <div className="ingest-name-line">
-                      <span className="ingest-kind">{INGEST_KIND_LABEL[item.kind] || item.kind}</span>
                       <span className="ingest-name" title={item.path}>{item.name}</span>
-                      <span className={`ingest-status s-${item.status}`}>{INGEST_STATUS_LABEL[item.status] || item.status}</span>
-                      {item.media_scraped && <span className="ingest-status s-scraped">已刮削</span>}
-                      {item.confidence > 0 && (
-                        <span className={`ingest-confidence${item.confidence >= 0.8 ? ' good' : item.confidence >= 0.5 ? ' mid' : ' bad'}`}>
-                          {Math.round(item.confidence * 100)}%
-                        </span>
-                      )}
+                      <span className={`ingest-status s-${item.status}${scraped ? ' s-scraped' : ''}`}>{statusText}</span>
                     </div>
+                    {/* 识别名称独占下一行，提示放进 placeholder，不再单独占一个标签 */}
                     <div className="ingest-title-line">
-                      <label>识别名称</label>
                       <input className="input ingest-title-input"
+                        placeholder="识别名称（可修改）"
+                        title="不对可改，批量识别按此名称搜索"
                         value={nameDraft[item.id] ?? (item.clean_title || item.title_guess || '')}
                         onChange={(e) => setNameDraft((d) => ({ ...d, [item.id]: e.target.value }))}
                         onBlur={() => saveName(item)}
                         onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
-                      <span className="muted small">不对可改，批量识别按此名称搜索</span>
-                      {['movie', 'tv'].includes(item.kind) && item.status !== 'incomplete' && (
+                      {['movie', 'tv'].includes(item.kind) && item.status !== 'incomplete' && !topCand && (
                         <button className="btn subtle small-btn" disabled={!!busy}
                           title="按当前识别名称搜索候选，确认后打开刮削界面"
                           onClick={() => scrapeItem(item)}>去刮削 →</button>
@@ -3012,25 +3240,30 @@ export function IngestModal({ onClose, startTask, onScrape }) {
                       {item.target_name ? ` · 已归集：${item.target_name.split(/[\\/]/).pop()}` : ''}
                       {item.error ? ` · ${item.error}` : ''}
                     </div>
-                    {item.candidates?.length > 0 && !['music', 'unknown'].includes(item.kind) && (
-                      <div className="ingest-pick">
-                        {item.candidates[0].poster && (
-                          <img className="ingest-pick-poster" src={tmdbProxy(item.candidates[0].poster)} alt="" />
+                    {topCand && !['music', 'unknown'].includes(item.kind) && (
+                      <div className="ingest-pick" title="最可能的匹配，点「去刮削」确认后写入元数据">
+                        {topCand.poster && (
+                          <img className="ingest-pick-poster" src={tmdbProxy(topCand.poster)} alt="" />
                         )}
                         <div className="ingest-pick-info">
-                          <span className="ingest-pick-label">最可能：</span>
-                          <strong>{item.candidates[0].title || item.name}</strong>
-                          {item.candidates[0].year ? <span> · {item.candidates[0].year}</span> : null}
-                          <small>匹配度 {Math.round(item.candidates[0].score || 0)} · TMDB #{item.candidates[0].id}</small>
+                          <span className="ingest-pick-label">最可能</span>
+                          <strong>{topCand.title || item.name}</strong>
+                          {topCand.year ? <span> · {topCand.year}</span> : null}
+                          <small>
+                            <span className={`confidence-badge ${(topCand.score || 0) >= 80 ? 'good' : (topCand.score || 0) >= 50 ? 'mid' : 'low'}`}>
+                              匹配 {Math.round(topCand.score || 0)}%
+                            </span>
+                            · TMDB #{topCand.id}
+                          </small>
                         </div>
                         <button className="btn small-btn" disabled={!!busy}
                           title="确认该候选、必要时先归集，然后打开刮削界面写入元数据/NFO/海报并按规则命名"
                           onClick={() => scrapeItem(item)}>去刮削 →</button>
                       </div>
                     )}
-                    {item.candidates?.length > 0 && (
-                      <div className="ingest-candidates">
-                        {item.candidates.slice(0, 4).map((cand) => {
+                    {alternates.length > 0 && (
+                      <div className="ingest-candidates" title="其他候选，点选后确认">
+                        {alternates.map((cand) => {
                           const active = item.kind === 'music'
                             ? (choice.album === cand.title || (!choice.album && cand.id === 'tag'))
                             : String(choice.external_id || '') === String(cand.id)
@@ -3063,9 +3296,10 @@ export function IngestModal({ onClose, startTask, onScrape }) {
             })}
           </div>
         ))}
-        {items.some((i) => ['moved', 'skipped'].includes(i.status)) && (
+        {items.some((i) => ['moved', 'skipped', 'scraped'].includes(i.status)) && (
           <p className="muted small">
-            已完成 {items.filter((i) => i.status === 'moved').length} 项迁移、
+            已完成 {items.filter((i) => i.status === 'scraped').length} 项刮削、
+            {items.filter((i) => i.status === 'moved').length} 项迁移、
             {items.filter((i) => i.status === 'skipped').length} 项跳过。
           </p>
         )}

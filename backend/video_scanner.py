@@ -131,10 +131,34 @@ def _container_episode_range(name):
     return max(ranges, key=lambda r: r[1] - r[0])
 
 
+# 季号必须出现在目录名「结尾附近」：发布组目录名里也会写 S2（如
+# "[Moozzi2] Grand Blue S2 (BD 1920x1080 x265-10Bit Flac)"），若把它当季目录，
+# 剧名就会被内层发布组目录污染。结尾只允许集号区间/年份这类补充块。
+_NAMED_SEASON_DIR = re.compile(
+    r"(?:^|[\s._\-])(?:season[\s._-]*|[Ss])0*(\d{1,2})"
+    r"(?:[\s._-]*(?:[\(\[]\s*\d{1,4}\s*[-~]\s*\d{1,4}\s*[\)\]])?[\s._-]*)?$",
+    re.I,
+)
+_NAMED_SEASON_CN = re.compile(r"第\s*(\d{1,2})\s*[季部]\s*$")
+_NAMED_SEASON_ORDINAL = re.compile(r"(\d{1,2})(?:st|nd|rd|th)[\s._-]*season\s*$", re.I)
+
+
+def _season_dir_number(name):
+    """目录名结尾的季号；发布组目录名中间的 S2 不算。"""
+    text = (name or "").strip()
+    for pattern in (_NAMED_SEASON_DIR, _NAMED_SEASON_CN, _NAMED_SEASON_ORDINAL):
+        match = pattern.search(text)
+        if match:
+            return int(match.group(1))
+    return None
+
+
 def _dir_episode_info(name):
     """解析目录名：返回 (季号或 None, 集号区间或 None)。
 
     季号 0 表示特典目录；季目录与集号分区目录都会被调用方从剧名路径里剥离。
+    「碧藍之海 S1」「Grand Blue Season 2」「某剧 第3季」这类带剧名的季目录
+    也必须识别，否则整个合集会被拆成多个单季剧集。
     """
     text = (name or "").strip()
     if not text:
@@ -148,6 +172,9 @@ def _dir_episode_info(name):
     )
     if match:
         return int(match.group(1)), _container_episode_range(text)
+    season = _season_dir_number(text)
+    if season is not None:
+        return season, _container_episode_range(text)
     if SEASON_RANGE_DIR.match(text):
         return None, None
     rng = _container_episode_range(text)
@@ -519,6 +546,77 @@ def _rate(value):
         return ""
 
 
+# —— 音轨/字幕轨元数据 ——
+# ffprobe 的 tags.language 是 ISO 639-2 三字母码（chi/jpn/eng…），直接展示无意义，
+# 统一映射成中文名；没有标记（und）时退回轨道标题里的「国语/粤语/日语」等字样。
+_LANG_NAMES = {
+    "chi": "中文", "zho": "中文", "cmn": "国语", "yue": "粤语", "jpn": "日语",
+    "eng": "英语", "kor": "韩语", "fre": "法语", "fra": "法语", "ger": "德语",
+    "deu": "德语", "spa": "西班牙语", "ita": "意大利语", "rus": "俄语",
+    "por": "葡萄牙语", "tha": "泰语", "vie": "越南语", "ara": "阿拉伯语",
+    "hin": "印地语", "mul": "", "und": "", "": "",
+}
+_TITLE_LANG_HINTS = (
+    ("国语", "国语"), ("国配", "国语"), ("台配", "国语"), ("普通话", "国语"),
+    ("粤语", "粤语"), ("广东话", "粤语"), ("日语", "日语"), ("英语", "英语"),
+    ("韩语", "韩语"), ("评论", "评论音轨"), ("commentary", "评论音轨"),
+)
+_SUB_CODECS = {
+    "subrip": "SRT", "srt": "SRT", "ass": "ASS", "ssa": "SSA",
+    "hdmv_pgs_subtitle": "PGS", "dvd_subtitle": "VOBSUB", "dvdsub": "VOBSUB",
+    "mov_text": "MOV_TEXT", "webvtt": "VTT", "text": "TEXT",
+}
+
+
+def _lang_name(stream):
+    tags = stream.get("tags") or {}
+    code = str(tags.get("language") or "").strip().lower()
+    name = _LANG_NAMES.get(code, "")
+    if name:
+        return name
+    blob = f"{tags.get('title') or ''} {tags.get('handler_name') or ''}".lower()
+    for hint, label in _TITLE_LANG_HINTS:
+        if hint in blob:
+            return label
+    return ""
+
+
+def _stream_info(audios, subs):
+    """音轨/字幕轨逐条元数据，供详情页展示；空则返回空串（未探测）。"""
+    audio_tracks = []
+    for s in audios:
+        try:
+            channels = int(s.get("channels") or 0)
+        except (TypeError, ValueError):
+            channels = 0
+        try:
+            bitrate = int(s.get("bit_rate") or 0)
+        except (TypeError, ValueError):
+            bitrate = 0
+        audio_tracks.append({
+            "codec": (s.get("codec_name") or "").upper(),
+            "channels": channels,
+            "bitrate": bitrate,
+            "language": _lang_name(s),
+            "title": (s.get("tags") or {}).get("title") or "",
+        })
+    subtitle_tracks = []
+    for s in subs:
+        disposition = s.get("disposition") or {}
+        codec = str(s.get("codec_name") or "").lower()
+        subtitle_tracks.append({
+            "codec": _SUB_CODECS.get(codec, codec.upper()),
+            "language": _lang_name(s),
+            "forced": bool(disposition.get("forced")),
+            "default": bool(disposition.get("default")),
+            "title": (s.get("tags") or {}).get("title") or "",
+        })
+    if not audio_tracks and not subtitle_tracks:
+        return ""
+    return json.dumps({"audio": audio_tracks, "subtitle": subtitle_tracks},
+                      ensure_ascii=False)
+
+
 def probe_video(path):
     """Return technical info via ffprobe. Missing ffprobe is non-fatal."""
     executable = find_ffprobe()
@@ -598,6 +696,7 @@ def probe_video(path):
             "bit_depth": bit_depth,
             "duration": float(fmt.get("duration") or video.get("duration") or 0),
             "stream_subtitle_count": len(subs),
+            "stream_info": _stream_info(audios, subs),
             "width": width,
             "height": height,
         }
@@ -632,11 +731,20 @@ def _technical(parsed, probe, path, stat):
         "group_tag": parsed["group_tag"],
         "size": stat.st_size,
         "mtime": stat.st_mtime,
+        "stream_subtitle_count": 0,
+        "stream_info": "",
     }
     for key in ("format", "resolution", "codec", "hdr", "audio_codec", "audio_channels",
                 "frame_rate", "bitrate", "duration"):
         if probe.get(key):
             values[key] = probe[key]
+    # 内置字幕轨数量：仅在有探测结果时写入（否则保留 0，不误判为无字幕）。
+    if probe and probe.get("stream_subtitle_count") is not None:
+        values["stream_subtitle_count"] = probe["stream_subtitle_count"]
+    # 音轨/字幕轨明细：探测成功但没有任何轨道时写 "{}" 作为「已探测」标记，
+    # 避免详情页每次打开都重新 ffprobe。
+    if probe:
+        values["stream_info"] = probe.get("stream_info") or "{}"
     return values
 
 
@@ -666,19 +774,34 @@ def parse_tv_path(rel_path, parsed=None):
     parents = list(parts[:-1])
     season_from_dir = None
     range_from_dir = None
-    # 从最内层目录往外剥离：特典目录（SPs/Specials）、季目录（Season 02 / S2），
-    # 以及网盘合集常见的「按集数分区」目录（1109-1114 / 普码 1123-1173 /
-    # Season 01 (0001-0061)）。它们都只是容器，不能当成剧名。
-    while parents:
-        last = parents[-1].strip()
-        dir_season, dir_range = _dir_episode_info(last)
-        if dir_season is None and dir_range is None:
-            break
+    # 从最内层往外找季目录（Season 02 / S2 / 碧藍之海 S1 / 1109-1114 分区）。
+    # 季目录及其以内的发布组/技术目录都只是容器，剧名在季目录的上一层：
+    # 例如 …/碧蓝之海 (2018)/碧藍之海 S1/[VCB-Studio] Grand Blue BDRip/…，
+    # 若只剥到季目录就停，剧名会被内层发布组目录污染成「Grand Blue」，
+    # 三季因此被拆成三个不同剧集。
+    season_index = None
+    for index in range(len(parents) - 1, -1, -1):
+        dir_season, dir_range = _dir_episode_info(parents[index].strip())
         if dir_season is not None and season_from_dir is None:
             season_from_dir = dir_season
         if dir_range and range_from_dir is None:
             range_from_dir = dir_range
-        parents = parents[:-1]
+        # 集区间容器（如 [01-12]）也可能出现在季目录更内侧；继续往外找季目录，
+        # 只记下它的区间信息，不在此停步。
+        if dir_season is not None:
+            season_index = index
+            break
+    if season_index is not None:
+        parents = parents[:season_index]
+    else:
+        # 无季目录时沿用旧逻辑：连续剥离无剧名的集区间容器
+        while parents:
+            dir_season, dir_range = _dir_episode_info(parents[-1].strip())
+            if dir_season is None and dir_range is None:
+                break
+            if dir_range and range_from_dir is None:
+                range_from_dir = dir_range
+            parents = parents[:-1]
 
     show_dir = parents[-1] if parents else ""
     title = parsed.get("show_hint") or parsed.get("title") or ""
@@ -774,7 +897,17 @@ def looks_absolute_numbering(infos):
         per_season.setdefault(info["season"], []).append(info["episode"])
     if any(season >= 2 and min(eps) > 1 for season, eps in per_season.items()):
         return True
-    return any(info.get("episode_range") for info in infos)
+
+    # 「[01-12]」这类从 1 开始的区间只是「本季全 12 集」的标注，不是全剧绝对编号。
+    # 真正的绝对编号区间往往从中段开始（1109-1114 / 0001-0061 且跨多季）。
+    # 各季都从 E01 开始且明确分了多季时，按普通多季剧处理。
+    ranged = [info for info in infos if info.get("episode_range")]
+    if not ranged:
+        return False
+    multi_season = len([s for s in per_season if s >= 1]) > 1
+    if multi_season and all(r["episode_range"][0] <= 1 for r in ranged):
+        return False
+    return True
 
 
 def _apply_absolute_numbering(items, sizes=None):
@@ -1230,14 +1363,15 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                         tech["format"], tech["resolution"], tech["codec"], tech["hdr"],
                         tech["audio_codec"], tech["audio_channels"], tech["frame_rate"],
                         tech["bitrate"], tech["bit_depth"], tech["duration"], tech["edition"],
-                        tech["source_tag"], tech["group_tag"], has_nfo, has_subtitle, scraped, now(),
+                        tech["source_tag"], tech["group_tag"], has_nfo, has_subtitle,
+                        tech["stream_subtitle_count"], tech["stream_info"], scraped, now(),
                     )
                     if old:
                         conn.execute(
                             "UPDATE movie_files SET title_id=?,rel_path=?,mtime=?,size=?,format=?,"
                             "resolution=?,codec=?,hdr=?,audio_codec=?,audio_channels=?,frame_rate=?,"
                             "bitrate=?,bit_depth=?,duration=?,edition=?,source_tag=?,group_tag=?,has_nfo=?,"
-                            "has_subtitle=?,scraped=?,updated_at=? WHERE id=?",
+                            "has_subtitle=?,stream_subtitle_count=?,stream_info=?,scraped=?,updated_at=? WHERE id=?",
                             values[:1] + values[3:] + (old["id"],),
                         )
                         updated += 1
@@ -1245,8 +1379,9 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                         conn.execute(
                             "INSERT INTO movie_files(title_id,source_id,path,rel_path,mtime,size,format,"
                             "resolution,codec,hdr,audio_codec,audio_channels,frame_rate,bitrate,bit_depth,"
-                            "duration,edition,source_tag,group_tag,has_nfo,has_subtitle,scraped,updated_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "duration,edition,source_tag,group_tag,has_nfo,has_subtitle,stream_subtitle_count,"
+                            "stream_info,scraped,updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             values,
                         )
                         added += 1
@@ -1286,18 +1421,19 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                         tech["format"], tech["resolution"], tech["codec"], tech["hdr"],
                         tech["audio_codec"], tech["audio_channels"], tech["frame_rate"],
                         tech["bitrate"], tech["bit_depth"], tech["duration"], has_nfo,
-                        has_subtitle, scraped, now(),
+                        has_subtitle, tech["stream_subtitle_count"], tech["stream_info"],
+                        scraped, now(),
                     )
                     if old:
                         update_values = [values[i] for i in (
                             0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13,
-                            14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                            14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
                         )]
                         conn.execute(
                             "UPDATE tv_episodes SET title_id=?,season_id=?,season_number=?,episode_number=?,"
                             "title=?,rel_path=?,mtime=?,size=?,format=?,resolution=?,codec=?,hdr=?,"
                             "audio_codec=?,audio_channels=?,frame_rate=?,bitrate=?,bit_depth=?,duration=?,"
-                            "has_nfo=?,has_subtitle=?,scraped=?,updated_at=? WHERE id=?",
+                            "has_nfo=?,has_subtitle=?,stream_subtitle_count=?,stream_info=?,scraped=?,updated_at=? WHERE id=?",
                             update_values + [old["id"]],
                         )
                         updated += 1
@@ -1306,8 +1442,8 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                             "INSERT INTO tv_episodes(title_id,season_id,source_id,season_number,episode_number,"
                             "title,path,rel_path,mtime,size,format,resolution,codec,hdr,audio_codec,"
                             "audio_channels,frame_rate,bitrate,bit_depth,duration,has_nfo,has_subtitle,"
-                            "scraped,updated_at) "
-                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "stream_subtitle_count,stream_info,scraped,updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             values,
                         )
                         added += 1

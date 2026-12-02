@@ -16,7 +16,8 @@ from video_scanner import find_ffprobe, probe_video, remote_fs_type
 # 只回填这些列；与 movie_files / tv_episodes 共有
 TECH_FIELDS = (
     "resolution", "codec", "hdr", "frame_rate", "bitrate",
-    "audio_codec", "audio_channels", "bit_depth",
+    "audio_codec", "audio_channels", "bit_depth", "stream_subtitle_count",
+    "duration",
 )
 # 前端展示用：字段 -> 中文名
 FIELD_LABELS = {
@@ -28,12 +29,14 @@ FIELD_LABELS = {
     "audio_codec": "音频编码",
     "audio_channels": "声道数",
     "bit_depth": "位深",
+    "stream_subtitle_count": "内置字幕",
+    "duration": "时长",
 }
 _TABLES = ("movie_files", "tv_episodes")
 
 
 def _filled_expr(field):
-    return f"SUM(CASE WHEN coalesce({field},0)>0 THEN 1 ELSE 0 END)" if field in ("bitrate", "bit_depth") \
+    return f"SUM(CASE WHEN coalesce({field},0)>0 THEN 1 ELSE 0 END)" if field in ("bitrate", "bit_depth", "stream_subtitle_count", "duration") \
         else f"SUM(CASE WHEN coalesce({field},'')<>'' THEN 1 ELSE 0 END)"
 
 
@@ -131,10 +134,17 @@ def backfill(report=None, cancelled=None, limit=0):
     probe_remote = str(settings.get("probe_remote") or "0") == "1"
     prefixes = _remote_prefixes()
 
+    # 只挑技术字段尚缺的行：探测一个 4K 文件动辄数秒，全库重探要好几小时，
+    # 而已有完整技术信息的文件没有任何收益。stream_info 为空说明还没探过音轨/
+    # 字幕轨明细，同样需要补。
+    missing_where = ("coalesce(resolution,'')='' OR coalesce(codec,'')='' "
+                     "OR coalesce(bitrate,0)=0 OR coalesce(duration,0)=0 OR coalesce(stream_info,'')=''")
     rows = []
     with connect() as conn:
         for table in _TABLES:
-            for row in conn.execute(f"SELECT id, path FROM {table}"):
+            for row in conn.execute(
+                f"SELECT id, path FROM {table} WHERE {missing_where} ORDER BY id"
+            ):
                 rows.append((table, row["id"], row["path"]))
     if limit > 0:
         rows = rows[:limit]
@@ -155,6 +165,9 @@ def backfill(report=None, cancelled=None, limit=0):
         else:
             probe = probe_video(path)
             values = {k: probe[k] for k in TECH_FIELDS if probe.get(k)} if probe else {}
+            if probe:
+                # 音轨/字幕轨明细：探测成功即落库（无轨道时写 "{}" 作已探测标记）
+                values["stream_info"] = probe.get("stream_info") or "{}"
             if values:
                 sets = ", ".join(f"{k}=?" for k in values)
                 with connect() as conn:

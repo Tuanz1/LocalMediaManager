@@ -195,6 +195,24 @@ def _episode_token_re(season, episode):
     )
 
 
+_BARE_EP_RE = re.compile(r"[\[\(]\s*0*(\d{1,4})(?:v\d+)?\s*[\]\)]")
+_EP_ONLY_RE = re.compile(
+    r"(?:^|[\s._\-])(?:EP|Episode|第)\s*0*(\d{1,4})(?:集)?(?=$|[\s._\-\]])", re.I)
+_EP_SKIP = {0, 480, 576, 720, 1080, 1440, 2160, 4320}
+
+
+def _bare_episode(name):
+    """提取 [01] / EP01 / 第01集 裸集号；分辨率与年份不算。"""
+    text = name or ""
+    for pattern in (_BARE_EP_RE, _EP_ONLY_RE):
+        for match in pattern.finditer(text):
+            value = int(match.group(1))
+            if value in _EP_SKIP or 1900 <= value <= 2099:
+                continue
+            return value
+    return None
+
+
 def _sidecar_tail(name, stem):
     """name 若属于该视频前缀，返回扩展名部分（含语言/thumb 标记），否则 None。"""
     if not stem or not name.startswith(stem):
@@ -203,8 +221,12 @@ def _sidecar_tail(name, stem):
     return tail if SIDECAR_TAIL_RE.match(tail) else None
 
 
-def _iter_sidecar_files(dirs):
-    """按给定顺序遍历目录里的附属文件，同一路径只出现一次。"""
+def _iter_sidecar_files(dirs, depth=2):
+    """按给定顺序遍历目录里的附属文件，同一路径只出现一次。
+
+    外挂字幕常放在视频所在目录的「外挂字幕 / subs」等子目录里，
+    因此向下递归两层；季目录/剧集根目录本身仍只扫一层，避免跨季串字幕。
+    """
     seen = set()
     for directory in dirs:
         if not directory:
@@ -213,13 +235,21 @@ def _iter_sidecar_files(dirs):
         if key in seen:
             continue
         seen.add(key)
-        try:
-            entries = sorted(Path(directory).iterdir())
-        except OSError:
-            continue
-        for path in entries:
-            if path.is_file() and path.suffix.lower() in SIDECAR_EXT:
-                yield path
+        base = Path(directory)
+        stack = [(base, 0 if depth else 1)]
+        while stack:
+            folder, level = stack.pop()
+            try:
+                entries = sorted(folder.iterdir())
+            except OSError:
+                continue
+            for path in entries:
+                if path.is_dir():
+                    if level < depth and not path.name.startswith(".") and \
+                            path.name.lower() not in ("extras", "specials", "封面", "海报"):
+                        stack.append((path, level + 1))
+                elif path.is_file() and path.suffix.lower() in SIDECAR_EXT:
+                    yield path
 
 
 def _plan_tv_sidecars(files, season_dirs, show_dir):
@@ -253,6 +283,7 @@ def _plan_tv_sidecars(files, season_dirs, show_dir):
         old = Path(row["path"])
         old_stem, new_stem = old.stem, Path(row["new_name"]).stem
         token = _episode_token_re(season, episode)
+        video_bare = _bare_episode(old_stem)
 
         for path in entries:
             if str(path) in used_sources:
@@ -260,11 +291,18 @@ def _plan_tv_sidecars(files, season_dirs, show_dir):
             name = path.name
             old_tail = _sidecar_tail(name, old_stem)
             new_tail = _sidecar_tail(name, new_stem)
+            bare_match = (video_bare is not None and
+                          path.suffix.lower() in {".srt", ".ass", ".ssa", ".sub", ".vtt", ".sup"} and
+                          _bare_episode(path.stem) == video_bare)
             if old_tail is not None and old_stem != new_stem:
                 # 旧前缀的附属文件跟着视频改名为新前缀
                 target_name = new_stem + old_tail
             elif old_tail is not None or new_tail is not None:
                 target_name = name
+            elif bare_match:
+                # 外挂字幕由不同压制组制作、文件名 stem 与视频完全不同，
+                # 只能按 [01] 裸集号配对（如 [UHA-WINGS][Grand Blue][01].sc.ass）
+                target_name = new_stem + path.suffix
             elif token.search(name):
                 # 刮削写入的 SxxExx 剧照 / Emby 命名的 nfo
                 if path.suffix.lower() in IMAGE_EXT:
@@ -1117,6 +1155,7 @@ def apply_media(media_id, selected=None):
     # 这种不是真冲突，降级为「去重」——保留规范名文件、删掉冗余源副本、DB 指向规范名。
     conflicts = []
     duplicate_targets = {}  # current → target（目标已存在且内容一致）
+    merge_folders = {}      # current → target（目标目录已存在：改为并入，不整目录改名）
     for item in items:
         if not chosen(item):
             continue
@@ -1130,6 +1169,11 @@ def apply_media(media_id, selected=None):
         if dst.exists() and str(dst).lower() != str(src).lower():
             if item["kind"] in ("file", "move") and _same_file_content(src, dst):
                 duplicate_targets[item["current"]] = str(dst)
+            elif item["kind"] in ("folder", "season") and dst.is_dir():
+                # 目标「片名 (年份)/」已存在（常见于之前刮削只写了海报/NFO）：
+                # 不能整目录改名过去，否则会一次阻断所有文件；改为把本部文件
+                # 直接搬进现有目录，已有的封面、演员图全部保留。
+                merge_folders[item["current"]] = str(dst)
             else:
                 conflicts.append(f"{dst} 已存在")
     if conflicts:
@@ -1199,6 +1243,10 @@ def apply_media(media_id, selected=None):
     for directory, dst in season_targets.items():
         src = Path(directory)
         if src.name == dst.name:
+            continue
+        if str(src) in merge_folders and dst.is_dir():
+            # 目标季目录已存在：分集按 item["target"] 直接并入，不整目录改名
+            skipped.append(f"季目录 {dst.name} 已存在，分集并入现有目录")
             continue
         try:
             if _safe_rename(src, dst):
@@ -1319,12 +1367,24 @@ def apply_media(media_id, selected=None):
     if folder_item and show_dir:
         dst = Path(folder_item["target"])
         if _norm(show_dir) != _norm(dst):
-            try:
-                if _safe_rename(show_dir, dst):
-                    dir_moves.append((str(show_dir), str(dst)))
-                    renamed.append({"kind": "folder", "from": str(show_dir), "to": str(dst)})
-            except OSError as exc:
-                errors.append(f"{show_dir.name} → {dst.name}：{exc}")
+            if str(show_dir) in merge_folders and dst.is_dir():
+                # 同名目标目录已存在（常见：之前刮削只写了海报/NFO）：
+                # 上面的文件移动已经把视频/侧车文件并入目标，这里只跳过目录改名，
+                # 并把搬空的源目录清掉，避免留下一个空壳目录反复被检查出来。
+                skipped.append(f"目标目录 {dst.name} 已存在，已并入现有目录（保留原有封面/NFO）")
+                try:
+                    if show_dir.is_dir() and not any(show_dir.iterdir()):
+                        show_dir.rmdir()
+                        removed_dirs.append(str(show_dir))
+                except OSError:
+                    pass
+            else:
+                try:
+                    if _safe_rename(show_dir, dst):
+                        dir_moves.append((str(show_dir), str(dst)))
+                        renamed.append({"kind": "folder", "from": str(show_dir), "to": str(dst)})
+                except OSError as exc:
+                    errors.append(f"{show_dir.name} → {dst.name}：{exc}")
 
     # 4.5) 合集/系列层：电影目录搬走后才变空，这里再试一次删除
     for path in sorted(empty_items, key=lambda p: str(p).count(os.sep), reverse=True):

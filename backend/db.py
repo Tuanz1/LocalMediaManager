@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS movie_files (
     group_tag TEXT DEFAULT '',
     has_nfo INTEGER DEFAULT 0,
     has_subtitle INTEGER DEFAULT 0,
+    stream_subtitle_count INTEGER DEFAULT 0,
+    stream_info TEXT DEFAULT '',
     scraped INTEGER DEFAULT 0,
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, path)
@@ -161,6 +163,8 @@ CREATE TABLE IF NOT EXISTS tv_episodes (
     duration REAL DEFAULT 0,
     has_nfo INTEGER DEFAULT 0,
     has_subtitle INTEGER DEFAULT 0,
+    stream_subtitle_count INTEGER DEFAULT 0,
+    stream_info TEXT DEFAULT '',
     scraped INTEGER DEFAULT 0,
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, path)
@@ -311,6 +315,8 @@ CREATE TABLE IF NOT EXISTS intake_items (
     target_name TEXT NOT NULL DEFAULT '',
     media_id INTEGER DEFAULT 0,
     manual_title INTEGER NOT NULL DEFAULT 0,
+    -- 多视频合集被人工指定为「电影」时，拆出的每部影片指向原单元（parent_id）。
+    parent_id INTEGER NOT NULL DEFAULT 0,
     reason TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
     mtime REAL NOT NULL DEFAULT 0,
@@ -421,11 +427,17 @@ def init_db():
             conn.execute("ALTER TABLE intake_items ADD COLUMN media_id INTEGER DEFAULT 0")
         if "manual_title" not in icols:
             conn.execute("ALTER TABLE intake_items ADD COLUMN manual_title INTEGER NOT NULL DEFAULT 0")
+        if "parent_id" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0")
         # 视频位深：旧库补齐（扫描时由 ffprobe 或文件名推断写入）。
         for table in ("movie_files", "tv_episodes"):
             tcols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if "bit_depth" not in tcols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN bit_depth INTEGER DEFAULT 0")
+            if "stream_subtitle_count" not in tcols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN stream_subtitle_count INTEGER DEFAULT 0")
+            if "stream_info" not in tcols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN stream_info TEXT DEFAULT ''")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value)
