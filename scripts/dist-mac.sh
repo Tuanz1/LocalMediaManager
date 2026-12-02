@@ -13,4 +13,5 @@ echo "ELECTRON_BUILDER_BINARIES_MIRROR=$ELECTRON_BUILDER_BINARIES_MIRROR"
 
 npm run build:web
 npm run build:sidecar
-electron-builder --mac --arm64
+# 用本地依赖里的 electron-builder：全局未安装时 PATH 里没有该命令
+./node_modules/.bin/electron-builder --mac --arm64

@@ -31,8 +31,12 @@ rm -rf dist-sidecar/emby-backend
 mv dist/emby-backend dist-sidecar/emby-backend
 rm -rf dist build-sidecar emby-backend.spec
 
-# ffprobe：优先系统 PATH 里的，捆绑进 .app（首次启动会复制到 ~/.emby-media-manager/bin）
+# ffprobe：优先系统 PATH，其次数据目录里已下载的那份（用户机器通常只有后者），
+# 捆绑进 .app 后首次启动会复制到 ~/.emby-media-manager/bin。
 FFPROBE_BIN="$(command -v ffprobe || true)"
+if [ -z "$FFPROBE_BIN" ] && [ -x "$HOME/.emby-media-manager/bin/ffprobe" ]; then
+  FFPROBE_BIN="$HOME/.emby-media-manager/bin/ffprobe"
+fi
 if [ -n "$FFPROBE_BIN" ]; then
   cp "$FFPROBE_BIN" dist-sidecar/ffprobe
   echo "bundled ffprobe: $FFPROBE_BIN"

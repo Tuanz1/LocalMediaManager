@@ -37,6 +37,10 @@
       {
         "from": "backend/dist-sidecar/emby-backend",
         "to": "backend/emby-backend"
+      },
+      {
+        "from": "backend/dist-sidecar/ffprobe",
+        "to": "backend/ffprobe"
       }
     ],
     "mac": {
