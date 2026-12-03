@@ -10,6 +10,22 @@ from pathlib import Path
 from config import FFPROBE_BIN, VIDEO_EXTENSIONS
 from db import connect, get_settings, now
 
+# ffprobe 的 format_name 是容器 MIME 名（matroska,webm / mov,mp4,...），
+# 直接展示给用户会出现「matroska」这类术语；统一映射成常见文件后缀。
+FORMAT_ALIASES = {
+    "matroska": "mkv", "mov": "mp4", "quicktime": "mov",
+    "mpegts": "ts", "mpeg": "mpg", "webm": "webm",
+}
+
+
+def normalize_video_format(value, fallback=""):
+    """容器名 -> 用户可读后缀；未知值原样小写返回。"""
+    first = str(value or "").strip().lower().split(",")[0]
+    if not first:
+        return str(fallback or "").lower()
+    return FORMAT_ALIASES.get(first, first)
+
+
 # 明确写出的季集标记：S01E02 / 1x02 / Season 1 Episode 2 / 第1季第2集
 TOKEN_PATTERNS = (
     r"[Ss](\d{1,2})[ ._-]*[Ee](\d{1,4})(?:v\d+)?",
@@ -20,7 +36,9 @@ TOKEN_PATTERNS = (
 
 # 只写了集号：EP12 / Episode 12 / 第12集
 EPISODE_ONLY_PATTERNS = (
-    r"(?:^|[\s._\-\[])(?:Episode|EP?)[ ._-]*(\d{1,4})(?!\d)",
+    # [E8D66444] 这类哈希会被 EP? 误读成 E8：数字后必须紧跟分隔/结尾，
+    # 不能再跟字母（v2 版本标记除外）。
+    r"(?:^|[\s._\-\[])(?:Episode|EP?)[ ._-]*(\d{1,4})(?:v\d+)?(?![\dA-Za-z])",
     r"第\s*(\d{1,4})\s*[集话話]",
 )
 
@@ -139,8 +157,23 @@ _NAMED_SEASON_DIR = re.compile(
     r"(?:[\s._-]*(?:[\(\[]\s*\d{1,4}\s*[-~]\s*\d{1,4}\s*[\)\]])?[\s._-]*)?$",
     re.I,
 )
-_NAMED_SEASON_CN = re.compile(r"第\s*(\d{1,2})\s*[季部]\s*$")
+_NAMED_SEASON_CN = re.compile(r"第\s*([一二三四五六七八九十]{1,3}|\d{1,2})\s*[季部]\s*$")
 _NAMED_SEASON_ORDINAL = re.compile(r"(\d{1,2})(?:st|nd|rd|th)[\s._-]*season\s*$", re.I)
+_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_number(text):
+    """把 一/二/十/十二 这类小写中文数字转成整数。"""
+    text = (text or "").strip()
+    if text.isdigit():
+        return int(text)
+    if text == "十":
+        return 10
+    if "十" in text:
+        head, tail = text.split("十", 1)
+        return (_CN_DIGITS.get(head, 1) * 10) + (_CN_DIGITS.get(tail, 0) if tail else 0)
+    return _CN_DIGITS.get(text)
 
 
 def _season_dir_number(name):
@@ -149,7 +182,10 @@ def _season_dir_number(name):
     for pattern in (_NAMED_SEASON_DIR, _NAMED_SEASON_CN, _NAMED_SEASON_ORDINAL):
         match = pattern.search(text)
         if match:
-            return int(match.group(1))
+            return _cn_number(match.group(1))
+    # 「第 1 季 / 第二季」之外的裸目录名「2」也按季号认，避免用户手选 1-11。
+    if re.fullmatch(r"\d{1,2}", text):
+        return int(text)
     return None
 
 
@@ -584,6 +620,7 @@ def _lang_name(stream):
 def _stream_info(audios, subs):
     """音轨/字幕轨逐条元数据，供详情页展示；空则返回空串（未探测）。"""
     audio_tracks = []
+    seen_audio = set()
     for s in audios:
         try:
             channels = int(s.get("channels") or 0)
@@ -593,12 +630,20 @@ def _stream_info(audios, subs):
             bitrate = int(s.get("bit_rate") or 0)
         except (TypeError, ValueError):
             bitrate = 0
+        codec = (s.get("codec_name") or "").upper()
+        language = _lang_name(s)
+        title = (s.get("tags") or {}).get("title") or ""
+        # 完全相同的音轨去重（ffprobe 偶尔重复上报同一条流），语言/标题不同的独立轨保留
+        sig = (codec, channels, bitrate, language, title)
+        if sig in seen_audio:
+            continue
+        seen_audio.add(sig)
         audio_tracks.append({
-            "codec": (s.get("codec_name") or "").upper(),
+            "codec": codec,
             "channels": channels,
             "bitrate": bitrate,
-            "language": _lang_name(s),
-            "title": (s.get("tags") or {}).get("title") or "",
+            "language": language,
+            "title": title,
         })
     subtitle_tracks = []
     for s in subs:
@@ -685,7 +730,7 @@ def probe_video(path):
         elif transfer in ("arib-std-b67", "arib_std_b67"):
             hdr = "HLG"
         return {
-            "format": (fmt.get("format_name") or "").split(",")[0],
+            "format": normalize_video_format(fmt.get("format_name")),
             "resolution": resolution,
             "codec": (video.get("codec_name") or "").upper(),
             "hdr": hdr,
@@ -738,6 +783,11 @@ def _technical(parsed, probe, path, stat):
                 "frame_rate", "bitrate", "duration"):
         if probe.get(key):
             values[key] = probe[key]
+    # 格式一律以真实文件后缀为准（ffprobe 对 mkv 给 matroska、mp4 给 mov），
+    # 只有后缀不可识别时才退回归一化后的容器名。
+    suffix = path.suffix.lower().lstrip(".")
+    values["format"] = suffix if suffix in VIDEO_EXTENSIONS else normalize_video_format(
+        values["format"], suffix)
     # 内置字幕轨数量：仅在有探测结果时写入（否则保留 0，不误判为无字幕）。
     if probe and probe.get("stream_subtitle_count") is not None:
         values["stream_subtitle_count"] = probe["stream_subtitle_count"]

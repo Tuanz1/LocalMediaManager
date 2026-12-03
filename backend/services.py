@@ -191,6 +191,32 @@ def apply_edits(track_ids, updates, options=None, task_id=None, report=None, can
     return {"done": done, "errors": errors, "message": f"已更新 {done} 个文件"}
 
 
+LRC_TIMESTAMP = re.compile(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]")
+LRC_META_LINE = re.compile(r"^\[?[A-Za-z]{2,10}:", re.I)
+
+
+def read_local_lyrics(audio_path):
+    """Read a same-name .lrc file beside the audio and return plain lyrics.
+
+    Metadata lines ([ar:], [ti:], ...) and timing stamps are stripped so the
+    result can be written to the lyrics tag and shown in Emby.
+    """
+    lrc = Path(audio_path).with_suffix(".lrc")
+    if not lrc.is_file():
+        return ""
+    try:
+        text = lrc.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return ""
+    lines = []
+    for raw in text.splitlines():
+        line = LRC_TIMESTAMP.sub("", raw).strip()
+        if not line or LRC_META_LINE.match(line):
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
 def _want_lyrics(options):
     """Resolve lyric fetching: explicit per-call option wins, else global setting."""
     if "fetch_lyrics" in options:
@@ -226,13 +252,24 @@ def apply_scrape(track_id, candidate, detail, matched, options=None):
             }
         except Exception:
             pass
-    if _want_lyrics(options) and matched.get("song_id"):
+    if _want_lyrics(options):
+        # 本地同名 .lrc 优先：整理时已随音频搬到位，比在线歌词更贴近用户手里的版本。
+        local = ""
         try:
-            lyrics = get_scraper(candidate.get("provider", "netease")).fetch_lyrics(matched["song_id"])
-            if lyrics:
-                updates["lyrics"] = lyrics
+            track_path = (get_track(track_id) or {}).get("path")
+            if track_path:
+                local = read_local_lyrics(track_path)
         except Exception:
             pass
+        if local:
+            updates["lyrics"] = local
+        elif matched.get("song_id"):
+            try:
+                lyrics = get_scraper(candidate.get("provider", "netease")).fetch_lyrics(matched["song_id"])
+                if lyrics:
+                    updates["lyrics"] = lyrics
+            except Exception:
+                pass
     result = apply_edits(
         [track_id], updates,
         options={

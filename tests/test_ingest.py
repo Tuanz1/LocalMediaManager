@@ -300,6 +300,54 @@ def test_split_movie_unit_creates_one_entry_per_video(tmp_path, monkeypatch):
     assert "拆分为 3 个电影条目" in parent["reason"]
 
 
+def test_split_movie_collection_uses_folder_name_for_numeric_files(tmp_path, monkeypatch):
+    """每部片子各占一个子文件夹、文件叫 00.mp4 时，片名取文件夹名而不是「00」。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "空之境界 1-10 影版"
+    for sub, file in (("1 俯瞰风景", "00.mp4"), ("3 痛觉残留", "00.mp4"), ("10 未来福音", "10.mkv")):
+        _touch(folder / sub / file, 32)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "mtime,updated_at) VALUES(?,?,?,'tv','pending','空之境界',0,'')",
+            (str(tmp_path), str(folder), folder.name),
+        ).lastrowid
+    result = ingest.update_item(item_id, {"kind": "movie", "status": "pending"})
+
+    assert len(result["split"]["created"]) == 3
+    with fake_connect() as conn:
+        children = conn.execute(
+            "SELECT * FROM intake_items WHERE parent_id=? ORDER BY id", (item_id,)).fetchall()
+    assert [c["clean_title"] for c in children] == ["俯瞰风景", "痛觉残留", "未来福音"]
+    # 列表里同时保留子目录，避免三个「00.mp4」看起来一模一样
+    assert [c["name"] for c in children] == [
+        "1 俯瞰风景/00.mp4", "3 痛觉残留/00.mp4", "10 未来福音/10.mkv"]
+
+
+def test_split_movie_collection_keeps_one_entry_per_folder(tmp_path, monkeypatch):
+    """同一子文件夹里的多个文件（分卷）算一部片，不要拆成两条同名影片。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    folder = tmp_path / "空之境界 1-10 影版"
+    _touch(folder / "1 俯瞰风景" / "00.mp4", 32)
+    _touch(folder / "7 杀人考察 后" / "01.mp4", 32)
+    _touch(folder / "7 杀人考察 后" / "02.mp4", 32)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "mtime,updated_at) VALUES(?,?,?,'tv','pending','空之境界',0,'')",
+            (str(tmp_path), str(folder), folder.name),
+        ).lastrowid
+    result = ingest.update_item(item_id, {"kind": "movie", "status": "pending"})
+
+    assert len(result["split"]["created"]) == 2
+    with fake_connect() as conn:
+        children = conn.execute(
+            "SELECT * FROM intake_items WHERE parent_id=? ORDER BY id", (item_id,)).fetchall()
+    assert [c["clean_title"] for c in children] == ["俯瞰风景", "杀人考察 后"]
+    assert [c["video_count"] for c in children] == [1, 2]
+    assert children[1]["is_dir"] == 1
+
+
 def test_split_single_video_movie_is_noop(tmp_path, monkeypatch):
     """单部电影不应被拆分。"""
     _isolated_ingest_db(tmp_path, monkeypatch)

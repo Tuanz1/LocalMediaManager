@@ -1424,11 +1424,15 @@ function MediaDirsSettings({ mediaType, sources = [], onSourcesChanged, onTask }
   )
 }
 
-export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onChanged, sources = [], onSourcesChanged, onTask }) {
+export function SettingsModal({ settings, initialTab = '', onClose, onSaved, onThemeChange, onChanged, sources = [], onSourcesChanged, onTask }) {
   const [form, setForm] = useState(settings)
-  const [active, setActive] = useState('ui')
+  const [active, setActive] = useState(initialTab || 'ui')
   const [query, setQuery] = useState('')
-  const [openGroups, setOpenGroups] = useState(['general', 'music'])
+  // 从媒体库的「目录」卡跳进来时，要把它所在的菜单组一起展开
+  const [openGroups, setOpenGroups] = useState(() => {
+    const group = SETTINGS_TREE.find((g) => (g.children || []).some((c) => c.id === initialTab))
+    return group ? ['general', 'music', group.id] : ['general', 'music']
+  })
   const [cookie, setCookie] = useState('')
   const [cookieMsg, setCookieMsg] = useState('')
   const [stats, setStats] = useState(null)
@@ -1586,20 +1590,14 @@ export function SettingsModal({ settings, onClose, onSaved, onThemeChange, onCha
       case 'ui':
         return (
           <>
-            <div className="theme-picker">
-              <span className="theme-picker-label">外观主题</span>
-              <div className="theme-options">
-                {[
-                  { value: 'light', label: '亮色', icon: '☀' },
-                  { value: 'dark', label: '深色', icon: '☾' },
-                  { value: 'system', label: '随系统', icon: '◐' },
-                ].map((t) => (
-                  <button key={t.value} type="button" className={`theme-option${(form.theme || 'dark') === t.value ? ' active' : ''}`} onClick={() => {
-                    setForm({ ...form, theme: t.value }); onThemeChange?.(t.value)
-                  }}>
-                    <span className="theme-option-icon">{t.icon}</span><span>{t.label}</span>
-                  </button>
-                ))}
+            <div className="settings-section">
+              <strong>外观</strong>
+              <div className="theme-single">
+                <span className="theme-single-dot" />
+                <div>
+                  <b>影院深色</b>
+                  <small>界面只有这一套配色：近黑底 + 紫罗兰强调色，长时间浏览不刺眼。</small>
+                </div>
               </div>
             </div>
             <div className="settings-section">
@@ -1922,11 +1920,36 @@ const fmtMinutes = (seconds) => {
   const s = Math.round(n % 60)
   return `${m}:${String(s).padStart(2, '0')}`
 }
-const fmtBytes = (bytes) => {
-  const n = Number(bytes)
-  if (!Number.isFinite(n) || n <= 0) return '-'
-  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`
-  return `${(n / 1024 ** 2).toFixed(1)} MB`
+// 分集技术属性标签：分辨率 / 编码 / HDR / 音轨 / 字幕，替代一堆空值输入框
+const episodeTechBadges = (d = {}) => {
+  const out = []
+  const res = String(d.resolution || '')
+  if (/2160|4k|uhd/i.test(res)) out.push(['4K', 'res'])
+  else if (/1080/i.test(res)) out.push(['1080p', 'res'])
+  else if (/720/i.test(res)) out.push(['720p', 'res'])
+  else if (res) out.push([res, 'res'])
+  const codec = String(d.codec || '')
+  if (/hevc|h\.?265|x265/i.test(codec)) out.push(['H.265', 'codec'])
+  else if (/h\.?264|avc|x264/i.test(codec)) out.push(['H.264', 'codec'])
+  else if (/av1/i.test(codec)) out.push(['AV1', 'codec'])
+  else if (codec) out.push([codec, 'codec'])
+  const hdr = String(d.hdr || '')
+  if (/davinci|dolby.?vision|dv:/i.test(hdr)) out.push(['Dolby Vision', 'hdr'])
+  else if (/hdr10\+/i.test(hdr)) out.push(['HDR10+', 'hdr'])
+  else if (/hdr/i.test(hdr)) out.push(['HDR10', 'hdr'])
+  const audio = String(d.audio_codec || '')
+  const ch = Number(d.audio_channels || 0)
+  const audioName = /atmos/i.test(audio) ? 'Atmos'
+    : /truehd/i.test(audio) ? 'TrueHD'
+      : /dts.?hd|dts/i.test(audio) ? 'DTS'
+        : /aac/i.test(audio) ? 'AAC'
+          : /flac/i.test(audio) ? 'FLAC' : audio
+  if (audioName) out.push([`${audioName}${ch ? ` ${ch}ch` : ''}`, 'audio'])
+  const subs = Number(d.stream_subtitle_count || 0)
+  if (subs > 0) out.push([`内嵌字幕${subs > 1 ? ` ${subs} 条` : ''}`, 'sub'])
+  if (Number(d.has_subtitle)) out.push(['外挂字幕', 'sub'])
+  if (!subs && !Number(d.has_subtitle)) out.push(['无字幕', 'sub'])
+  return out
 }
 // 第 0 季 = Emby 的 Specials
 const seasonName = (n) => (Number(n) === 0 ? '特别篇' : `第 ${n} 季`)
@@ -1996,7 +2019,7 @@ export function TvNodeDetail({ node, onBack, onOpenShow, onOpenEpisode, refreshK
         <div className="detail-scroll">
           <div className="section-head">季信息</div>
           <div className="form-grid">
-            <label><span>所属剧集</span><input readOnly value={data.show_title || ''} /></label>
+            <label><span>所属节目</span><input readOnly value={data.show_title || ''} /></label>
             <label><span>季号</span><input readOnly value={data.season_number === 0 ? '0（特别篇）' : (data.season_number ?? '')} /></label>
             <label><span>播出日期</span><input readOnly value={data.air_date || '未知'} /></label>
             <label><span>集数</span><input readOnly value={episodes.length || data.episode_count || 0} /></label>
@@ -2020,7 +2043,7 @@ export function TvNodeDetail({ node, onBack, onOpenShow, onOpenEpisode, refreshK
         </div>
         <div className="detail-actions">
           <button className="btn subtle" onClick={onBack}>返回</button>
-          <button className="btn subtle" onClick={onOpenShow}>查看剧集详情</button>
+          <button className="btn subtle" onClick={onOpenShow}>查看节目详情</button>
         </div>
       </>
     )
@@ -2045,31 +2068,30 @@ export function TvNodeDetail({ node, onBack, onOpenShow, onOpenEpisode, refreshK
       <div className="detail-scroll">
         <div className="section-head">分集信息</div>
         <div className="form-grid">
-          <label><span>所属剧集</span><input readOnly value={data.show_title || ''} /></label>
-          <label><span>季 / 集</span><input readOnly value={se} /></label>
-          <label><span>播出日期</span><input readOnly value={data.air_date || '未知'} /></label>
-          <label><span>时长</span><input readOnly value={fmtMinutes(data.duration)} /></label>
-          <label><span>分辨率</span><input readOnly value={data.resolution || ''} /></label>
-          <label><span>格式</span><input readOnly value={data.format || ''} /></label>
-          <label><span>视频编码</span><input readOnly value={[data.codec, data.hdr].filter(Boolean).join(' / ')} /></label>
-          <label><span>音频</span><input readOnly value={[data.audio_codec, data.audio_channels].filter(Boolean).join(' / ')} /></label>
-          <label><span>码率</span><input readOnly value={data.bitrate ? `${data.bitrate} kbps` : ''} /></label>
-          <label><span>文件大小</span><input readOnly value={fmtBytes(data.size)} /></label>
-          <label><span>字幕</span><input readOnly value={data.has_subtitle ? '有' : '无'} /></label>
-          <label><span>NFO</span><input readOnly value={data.has_nfo ? '有' : '无'} /></label>
+          <label><span>播出时间</span><input readOnly value={data.air_date || '未知'} /></label>
+          <label><span>时长</span><input readOnly value={Number(data.runtime) ? `${data.runtime} 分钟` : fmtMinutes(data.duration)} /></label>
+          <label><span>TMDB ID</span><input readOnly value={data.tmdb_id || '-'} /></label>
+          <label><span>IMDb ID</span><input readOnly value={data.imdb_id || '-'} /></label>
         </div>
+        <div className="section-head">视频属性</div>
+        {(() => {
+          const badges = episodeTechBadges(data)
+          return badges.length
+            ? <div className="tv-tech-badges">
+              {badges.map(([label, kind], i) => <em key={i} className={`media-badge ${kind}`} title={label}>{label}</em>)}
+            </div>
+            : <p className="muted small">暂无视频技术信息，刮削或刷新后可显示</p>
+        })()}
         <div className="section-head">简介</div>
         <p className="muted small overview-clamp">{data.overview || '暂无简介'}</p>
         <div className="section-head">文件</div>
         <div className="file-info">
           <div><span>路径</span><b>{data.rel_path || data.path || '-'}</b></div>
-          {data.tmdb_id && <div><span>TMDB</span><b>{data.tmdb_id}</b></div>}
-          {data.imdb_id && <div><span>IMDb</span><b>{data.imdb_id}</b></div>}
         </div>
       </div>
       <div className="detail-actions">
         <button className="btn subtle" onClick={onBack}>返回</button>
-        <button className="btn subtle" onClick={onOpenShow}>查看剧集详情</button>
+        <button className="btn subtle" onClick={onOpenShow}>查看节目详情</button>
       </div>
     </>
   )

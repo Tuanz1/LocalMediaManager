@@ -109,8 +109,12 @@ export const api = {
   videoEdit: (id, updates) => request(`/api/media/${id}`, { method: 'PUT', body: { updates } }),
   videoBatchEdit: (ids, updates) => request('/api/media/batch-edit', { method: 'POST', body: { ids, updates } }),
   videoNaming: (id) => request(`/api/media/${id}/naming`),
+  videoNamingBatch: (mediaType) => request(`/api/naming/batch?media_type=${encodeURIComponent(mediaType || '')}`),
   videoNamingApply: (id, paths) => request(`/api/media/${id}/naming/apply`, { method: 'POST', body: { paths: paths || [] } }),
   videoNamingOrganize: (id) => request(`/api/media/${id}/naming/organize`, { method: 'POST' }),
+  mediaRefresh: (id) => request(`/api/media/${id}/refresh`, { method: 'POST' }),
+  mediaArtworkFill: (id, kind) => request(`/api/media/${id}/artwork/fill`, { method: 'POST', body: { kind } }),
+  mediaDeleteFiles: (id, confirm) => request(`/api/media/${id}/delete-files`, { method: 'POST', body: { confirm } }),
   videoSettings: () => request('/api/video/providers/config'),
   videoDuplicates: (mediaType) => request(
     '/api/duplicates/video?' + new URLSearchParams(mediaType ? { media_type: mediaType } : {})
@@ -130,6 +134,15 @@ export const api = {
   ingestScrapeEntry: (id) => request(`/api/ingest/items/${id}/scrape-entry`, { method: 'POST', body: {} }),
   ingestSkip: (ids) => request('/api/ingest/skip', { method: 'POST', body: { ids } }),
   ingestDeleteItem: (id) => request(`/api/ingest/items/${id}`, { method: 'DELETE' }),
+  // 整理 v2：探测 / 认片 / 计划 / 预览 / 执行
+  ingestV2Inspect: (id) => request(`/api/ingest/v2/${id}/inspect`),
+  ingestV2Collection: (id) => request(`/api/ingest/v2/collection/${id}`),
+  ingestV2SeasonEpisodes: (tmdbId) => request(`/api/ingest/v2/season-episodes?tmdb_id=${encodeURIComponent(tmdbId || '')}`),
+  ingestV2Search: (body) => request('/api/ingest/v2/search', { method: 'POST', body }),
+  ingestV2Plan: (id, body) => request(`/api/ingest/v2/${id}/plan`, { method: 'POST', body }),
+  ingestV2Preview: (id, body) => request(`/api/ingest/v2/${id}/preview`, { method: 'POST', body }),
+  ingestV2Apply: (id, body) => request(`/api/ingest/v2/${id}/apply`, { method: 'POST', body }),
+  ingestV2CollectionApply: (id, body) => request(`/api/ingest/v2/collection/${id}/apply`, { method: 'POST', body }),
 }
 
 // 影视重复删除的确认偏好与音乐删除分开，避免音乐端勾选后影视删除被跳过确认

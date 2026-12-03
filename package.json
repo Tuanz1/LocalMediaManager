@@ -2,7 +2,7 @@
   "name": "emby-media-manager",
   "productName": "Emby Media Manager",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "本地媒体库管理工作台（macOS 原生应用）",
   "main": "electron/main.cjs",
   "author": "ricklee",

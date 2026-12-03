@@ -353,6 +353,10 @@ def scan_intake(report=None, cancelled=None):
                 continue  # 分类子目录本身不参与扫描
             if entry.is_file() and entry.suffix.lower() in (".tmp", ".qkdownloading"):
                 continue
+            # .lrc 是音频的歌词侧车：随主音频一起迁移，不单独列为待整理条目。
+            # 没有同名音频的孤儿歌词同样无整理意义，一并跳过。
+            if entry.is_file() and entry.suffix.lower() == ".lrc":
+                continue
             found.append((root, entry))
 
     with connect() as conn:
@@ -450,7 +454,9 @@ def scan_intake(report=None, cancelled=None):
     with connect() as conn:
         for path_str, row in known.items():
             if row.get("status") in ("moved", "skipped") or row.get("parent_id"):
-                continue  # 拆分出的单片不是顶层条目，重扫时不要误删
+                # 同名 .lrc 曾作为 skipped 的 unknown 条目落库，歌词改为随音频迁移后要清掉。
+                if row.get("status") != "skipped" or not str(row.get("name") or "").lower().endswith(".lrc"):
+                    continue
             conn.execute("DELETE FROM intake_items WHERE id=?", (row["id"],))
 
     message = f"扫描完成：新增 {added} 项，更新 {updated} 项，共 {total} 项"
@@ -741,11 +747,41 @@ def _normalize_tv_episode_names(folder, folder_name):
     return notes
 
 
-def _movie_title_from_video(video, fallback=""):
+_LEADING_ORDINAL = re.compile(r"^\s*\d{1,2}\s*(?:[.、,，\-–—_]+\s*|\s+)(?=\S)")
+
+
+def _folder_title_for_video(video, root=""):
+    """文件是 00.mp4 这种无意义编号时，用所在文件夹名当片名。
+
+    典型结构：`空之境界 1-10 影版/1 俯瞰风景/00.mp4`。
+    文件夹前的顺序号（`1 `、`02.`）去掉，剩下的才是能拿去搜 TMDB 的片名。
+    """
+    path = Path(video)
+    parent = path.parent
+    if root:
+        try:
+            root_path = Path(root)
+            if parent == root_path or root_path not in parent.parents:
+                return ""
+        except (OSError, ValueError):
+            return ""
+    name = re.sub(r"\s+", " ", parent.name or "").strip()
+    if len(name) < 2:
+        return ""
+    name = _LEADING_ORDINAL.sub("", name).strip()
+    return name if len(name) >= 2 else ""
+
+
+def _movie_title_from_video(video, fallback="", root=""):
     """从单片文件名提炼片名；保留续集序号，「钢铁侠 2.mkv」→「钢铁侠 2」。"""
     name = Path(video).name
     from video_scanner import parse_video_name
     title = str(parse_video_name(name).get("title") or "").strip()
+    # 合集里「一部片一个子文件夹」时，文件夹名比文件名可靠：
+    # 里面可能叫 00.mp4，也可能是一长串「[BD 1920x1080 AVC FLAC]」压制参数。
+    folder = _folder_title_for_video(video, root)
+    if folder:
+        return folder
     if len(title) >= 2 and not title.isdigit():
         return title
     found = _parse_numeric_episode(name)
@@ -754,13 +790,29 @@ def _movie_title_from_video(video, fallback=""):
     return fallback or Path(video).stem
 
 
+def _natural_key(text):
+    """把 1、2、10 按数字大小排序，避免 10 排在 2 前面。"""
+    key = []
+    for part in re.split(r"(\d+)", str(text or "").lower()):
+        key.append((0, int(part)) if part.isdigit() else (1, part))
+    return key
+
+
 def _movie_unit_videos(item):
-    """合集单元里的全部视频文件，按文件名排序（钢铁侠 1/2/3 → 顺序一致）。"""
+    """合集单元里的全部视频文件，按「子目录 + 文件名」自然顺序排（钢铁侠 1/2/3）。"""
     path = Path(item.get("path") or "")
     if not path.is_dir():
         return []
-    return sorted((Path(p) for p in _unit_files(path)["videos"]),
-                  key=lambda p: p.name.lower())
+    videos = [Path(p) for p in _unit_files(path)["videos"]]
+
+    def key(video):
+        try:
+            rel = str(video.relative_to(path))
+        except ValueError:
+            rel = video.name
+        return _natural_key(rel)
+
+    return sorted(videos, key=key)
 
 
 def split_movie_unit(item_id, report=None):
@@ -783,37 +835,60 @@ def split_movie_unit(item_id, report=None):
     if len(videos) < 2:
         return {"created": [], "reason": "只有一个视频，无需拆分"}
 
-    created = []
+    # 视频分散在不同子文件夹时（空之境界 1-10 影版/1 俯瞰风景/00.mp4），
+    # 一个子文件夹就是一部影片；同一文件夹里的多个文件（分卷/多版本）合成
+    # 一个条目，交给电影工作台判断「多版本 / 合集」，不要拆成两部片。
+    root = Path(item.get("path") or "")
+    by_folder: dict[Path, list[Path]] = {}
     for video in videos:
-        video_path = str(video)
+        by_folder.setdefault(video.parent, []).append(video)
+    units: list[tuple[Path, list[Path]]] = []
+    multi_folder = len(by_folder) > 1
+    for folder, files in by_folder.items():
+        if multi_folder and len(files) > 1:
+            units.append((folder, files))
+        else:
+            units.extend((video, [video]) for video in files)
+
+    created = []
+    for unit_path, unit_videos in units:
+        unit = str(unit_path)
         with connect() as conn:
             existing = conn.execute(
-                "SELECT id FROM intake_items WHERE path=?", (video_path,)).fetchone()
+                "SELECT id FROM intake_items WHERE path=?", (unit,)).fetchone()
             if existing:
                 created.append(existing["id"])
                 continue
-        title = _movie_title_from_video(video,
-                                        item.get("clean_title") or item.get("title_guess") or "")
+        first = unit_videos[0]
+        title = _movie_title_from_video(
+            first, item.get("clean_title") or item.get("title_guess") or "",
+            item.get("path") or "")
+        # 文件名只是 00/01 时，列表里也带上子目录名，一眼知道这是哪一部
+        display_name = unit_path.name
         try:
-            size = video.stat().st_size
-            mtime = video.stat().st_mtime
+            display_name = str(unit_path.relative_to(root))
+        except (ValueError, OSError):
+            display_name = unit_path.name
+        try:
+            size = sum(v.stat().st_size for v in unit_videos)
+            mtime = max(v.stat().st_mtime for v in unit_videos)
         except OSError:
             size, mtime = 0, 0
         from video_scanner import parse_video_name
-        info = parse_video_name(video.name)
+        info = parse_video_name(first.name)
         fields = {
             "download_dir": item.get("download_dir") or "",
-            "path": video_path,
-            "name": video.name,
-            "is_dir": 0,
+            "path": unit,
+            "name": display_name,
+            "is_dir": 1 if unit_path.is_dir() else 0,
             "kind": "movie",
             "status": "pending",
             "title_guess": title,
             "clean_title": title,
             "year": str(info.get("year") or item.get("year") or ""),
             "season_count": 0,
-            "file_count": 1,
-            "video_count": 1,
+            "file_count": len(unit_videos),
+            "video_count": len(unit_videos),
             "audio_count": 0,
             "size": size,
             "confidence": 0,
@@ -876,6 +951,17 @@ def _movie_folder_name(row):
     return f"{title} ({year})" if year else title
 
 
+def _music_name_parts(name):
+    """从文件名拆出歌手与标题：'Maroon 5 - Maps.flac' -> ('Maroon 5', 'Maps')。"""
+    stem = Path(str(name or "")).stem
+    for sep in (" - ", " – ", " — ", "_", "-"):
+        if sep in stem:
+            left, _, right = stem.partition(sep)
+            if left.strip() and right.strip():
+                return left.strip(), right.strip()
+    return "", stem.strip()
+
+
 def _music_target_parts(row):
     choice = json.loads(row.get("choice_json") or "{}")
     artist = (choice.get("artist") or "").strip()
@@ -884,10 +970,87 @@ def _music_target_parts(row):
         tags = _unit_audio_tags(Path(row["path"]))
         artist = artist or tags.get("artist") or ""
         album = album or tags.get("album") or ""
+    # 本地标签为空（网盘无损文件常见）：用文件名兜底，避免落到「未知艺术家/未知专辑」。
+    if not artist or not album:
+        file_artist, file_title = _music_name_parts(row.get("name") or row.get("path") or "")
+        artist = artist or file_artist
+        album = album or file_title
     from video_naming import sanitize_name
     artist = sanitize_name(artist) or "未知艺术家"
     album = sanitize_name(album) or sanitize_name(row.get("name") or "") or "未知专辑"
     return artist, album
+
+
+def _music_lyrics_move(source, album_dir):
+    """Move same-name .lrc files into the album dir and embed lyrics in audio tags."""
+    notes = []
+    audio_files = []
+    if source.is_dir():
+        audio_files = [p for p in album_dir.iterdir()
+                       if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS]
+    else:
+        audio = next((p for p in album_dir.iterdir()
+                      if p.is_file() and p.suffix.lower() == source.suffix.lower()), None)
+        if audio:
+            audio_files = [audio]
+            for side in list(source.parent.iterdir()):
+                if not side.is_file() or side.suffix.lower() != ".lrc":
+                    continue
+                if not side.name.startswith(source.stem):
+                    continue
+                tail = side.name[len(source.stem):]
+                dst = audio.with_name(audio.stem + tail)
+                if dst.exists():
+                    continue
+                try:
+                    shutil.move(str(side), str(dst))
+                    notes.append(f"歌词 {side.name} 已随音频迁移")
+                except OSError:
+                    pass
+    # 写入内嵌歌词并同步已入库曲目的路径/歌词，后续刮削会优先用本地 .lrc。
+    try:
+        from services import read_local_lyrics
+        from metadata import write_metadata
+    except ImportError:
+        return notes
+    for audio in audio_files:
+        lyrics = read_local_lyrics(audio)
+        if not lyrics:
+            continue
+        try:
+            write_metadata(str(audio), {"lyrics": lyrics})
+            notes.append(f"{audio.name} 已写入本地歌词")
+        except Exception:
+            pass
+        old = str(source / audio.relative_to(album_dir)) if source.is_dir() else str(source)
+        try:
+            with connect() as conn:
+                conn.execute("UPDATE tracks SET path=?, lyrics=? WHERE path=?",
+                             (str(audio), lyrics, old))
+        except Exception:
+            pass
+    return notes
+
+
+def _scrape_intake_music(album_dir, category_root, report=None, cancelled=None):
+    """音乐迁移完成后：登记音乐源 -> 扫描入库 -> 按曲名自动刮削。刮削失败不影响迁移结果。"""
+    try:
+        source_id = _ensure_intake_source(category_root, "music", "音乐")
+        from scanner import scan_source
+        scan_source(source_id, str(category_root), report, cancelled)
+        from services import batch_scrape
+        with connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM tracks WHERE path LIKE ? ORDER BY id",
+                (str(album_dir) + "%",),
+            ).fetchall()
+        ids = [r["id"] for r in rows]
+        if not ids:
+            return "未找到入库曲目，跳过自动刮削"
+        result = batch_scrape(ids, {"kind": "song"}, report, cancelled)
+        return f"已自动刮削 {result.get('done') or 0} 首"
+    except Exception as exc:  # noqa: BLE001 刮削失败只提示，不回滚已完成的迁移
+        return f"自动刮削未完成：{str(exc)[:90]}"
 
 
 def apply_intake(ids=None, report=None, cancelled=None):
@@ -945,8 +1108,13 @@ def apply_intake(ids=None, report=None, cancelled=None):
                 relink = (_ensure_intake_source(dest_dir, kind, category), dest_dir)
             elif kind == "music":
                 artist, album = _music_target_parts(row)
-                dest_dir = Path(row["download_dir"]) / categories["music"] / artist
+                category_root = Path(row["download_dir"]) / categories["music"]
+                dest_dir = category_root / artist
                 target, notes = _move_renamed(source, dest_dir, album)
+                # 同名 .lrc 必须跟着音频进专辑目录，并写入歌词标签。
+                notes += _music_lyrics_move(source, target)
+                # 迁移完成后立即登记音乐源、扫描入库并自动刮削，不必再去音乐库手动触发。
+                notes.append(_scrape_intake_music(target, category_root, report, cancelled))
             else:
                 raise ValueError("类型未确定，请先在清单中选择音乐/电影/节目")
             if relink and row.get("media_id"):
@@ -1472,7 +1640,48 @@ def diff_provider(settings, provider):
 
 # ---------------------------------------------------------------- 清单
 
+def _dup_key(text: str) -> str:
+    """同一部片的目录名归一：去掉序号/年份/标点，用来找「已迁移的重复目录」。"""
+    head = re.split(r"[\[【(（]", str(text or ""))[0]
+    return re.sub(r"[\d\W]", "", head).lower()
+
+
+def _retire_ghost_children():
+    """合集拆出的子条目：源文件已被另一份重复目录迁移走时，不再当作待办。
+
+    典型情况是「钢铁侠 1-3」与「钢铁侠 1 3」两份目录：后者被跳过，
+    它的子条目却还留在清单里，看起来像没迁移。源文件确实不存在且能找到
+    同名的已迁移目录时，把这些子条目标成 moved 收尾。
+    """
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT c.id, c.path, c.name, p.status AS parent_status, p.name AS parent_name "
+            "FROM intake_items c JOIN intake_items p ON p.id=c.parent_id "
+            "WHERE c.status NOT IN ('moved','skipped') AND c.is_dir=0").fetchall()
+        if not rows:
+            return
+        moved = [dict(r) for r in conn.execute(
+            "SELECT id,name,media_id FROM intake_items WHERE status='moved'").fetchall()]
+        keys = {}
+        for row in moved:
+            keys.setdefault(_dup_key(row.get("name")), []).append(row)
+        now = _now()
+        for row in rows:
+            if Path(row["path"] or "").exists():
+                continue
+            key = _dup_key(row["parent_name"])
+            twin = [m for m in keys.get(key, []) if m["id"] != row["id"]]
+            if not twin:
+                continue
+            conn.execute(
+                "UPDATE intake_items SET status='moved', media_id=?, target_name=?, "
+                "reason=?, error='', updated_at=? WHERE id=?",
+                (twin[0].get("media_id") or 0, twin[0].get("name") or "",
+                 "源文件已随重复目录一起迁移", now, row["id"]))
+
+
 def list_items():
+    _retire_ghost_children()
     with connect() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM intake_items ORDER BY "

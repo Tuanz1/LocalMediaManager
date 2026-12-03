@@ -2,8 +2,9 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
-from config import DB_PATH, DEFAULT_SETTINGS
+from config import DB_PATH, DEFAULT_SETTINGS, VIDEO_EXTENSIONS
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -317,6 +318,8 @@ CREATE TABLE IF NOT EXISTS intake_items (
     manual_title INTEGER NOT NULL DEFAULT 0,
     -- 多视频合集被人工指定为「电影」时，拆出的每部影片指向原单元（parent_id）。
     parent_id INTEGER NOT NULL DEFAULT 0,
+    stage TEXT NOT NULL DEFAULT '',
+    plan_json TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
     mtime REAL NOT NULL DEFAULT 0,
@@ -429,6 +432,11 @@ def init_db():
             conn.execute("ALTER TABLE intake_items ADD COLUMN manual_title INTEGER NOT NULL DEFAULT 0")
         if "parent_id" not in icols:
             conn.execute("ALTER TABLE intake_items ADD COLUMN parent_id INTEGER NOT NULL DEFAULT 0")
+        # 整理 v2：条目当前步骤与整份整理计划（电影主版本 / 节目季·来源·集选择）。
+        if "stage" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
+        if "plan_json" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN plan_json TEXT NOT NULL DEFAULT ''")
         # 视频位深：旧库补齐（扫描时由 ffprobe 或文件名推断写入）。
         for table in ("movie_files", "tv_episodes"):
             tcols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -442,6 +450,22 @@ def init_db():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value)
             )
+        # 迁移：旧版把 ffprobe 的容器名直接写进 format（matroska/mov/mpegts），
+        # 按真实后缀回填成用户可读格式，避免列表/详情出现「matroska」。
+        video_formats = {ext.lstrip(".") for ext in VIDEO_EXTENSIONS}
+        for table in ("movie_files", "tv_episodes"):
+            rows = conn.execute(
+                f"SELECT id, path, format FROM {table} WHERE LOWER(format) IN "
+                "('matroska','mov','quicktime','mpegts','mpeg')"
+            ).fetchall()
+            for row in rows:
+                suffix = Path(row["path"] or "").suffix.lower().lstrip(".")
+                fixed = suffix if suffix in video_formats else {
+                    "matroska": "mkv", "mov": "mp4", "quicktime": "mov",
+                    "mpegts": "ts", "mpeg": "mpg",
+                }.get(str(row["format"] or "").lower(), "")
+                if fixed:
+                    conn.execute(f"UPDATE {table} SET format=? WHERE id=?", (fixed, row["id"]))
         # 迁移：仍在使用旧默认模板的用户升级到 Emby 推荐结构
         conn.execute(
             "UPDATE settings SET value=? WHERE key='organize_template' AND value=?",

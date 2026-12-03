@@ -21,6 +21,7 @@ from pathlib import Path
 
 from config import VIDEO_EXTENSIONS
 from db import connect, row_to_dict
+from path_guard import within
 from video_scanner import is_disc_extras_dir
 
 INVALID_CHARS = re.compile(r'[\\/:*?"<>|]')
@@ -582,18 +583,29 @@ def _plan_tv(title, episodes):
     # 分集文件名不带年份：文档示例为 `Glee S01E01.mp4`（年份只在剧集目录上）
     series = sanitize_name(title.get("title")) or "未命名"
     series = re.sub(r"\s*[(（](?:19|20)\d{2}[)）]\s*$", "", series).strip() or series
-    folder_target = show_dir.parent / show
-
     source_root = str(title.get("source_path") or "")
+    # 目标剧集目录必须留在数据源内：show_dir.parent 可能上溯到挂载盘根
+    # （例如分集横跨两个来源目录），此时直接锚定回数据源根。
+    folder_parent = show_dir.parent
+    if source_root and not within(folder_parent, source_root):
+        folder_parent = Path(source_root)
+    folder_target = folder_parent / show
+
     # 分集直接放在数据源根目录时，剧集目录就是数据源本身：
     # 既不能改名，也不能按季建目录（会把不同剧混进同一个 Season 目录）。
-    blocked = bool(source_root) and _norm(show_dir) == _norm(source_root)
+    # 分集整体位于数据源之外时同样不跨目录移动，避免把文件搬到挂载盘根。
+    out_of_source = bool(source_root) and not within(show_dir, source_root)
+    blocked = bool(source_root) and (_norm(show_dir) == _norm(source_root) or out_of_source)
+    warnings = []
+    if out_of_source:
+        warnings.append("分集文件位于数据源目录之外，已跳过目录改名与跨目录移动")
 
     season_dirs = {}
-    for ep in episodes:
-        parent = Path(ep["path"]).parent
-        if parent != show_dir:
-            season_dirs[str(parent)] = int(ep.get("season_number") or 0)
+    if not blocked:
+        for ep in episodes:
+            parent = Path(ep["path"]).parent
+            if parent != show_dir:
+                season_dirs[str(parent)] = int(ep.get("season_number") or 0)
 
     seasons = sorted({int(ep.get("season_number") or 0) for ep in episodes})
     # 单季也统一放进 Season 01：Emby 虽然允许扁平（分集直接在剧集目录下），
@@ -608,11 +620,10 @@ def _plan_tv(title, episodes):
         for directory, number in season_dirs.items()
     }
 
-    warnings = []
     items = []
-    if blocked:
+    if blocked and not out_of_source:
         warnings.append("分集直接位于数据源根目录，未重命名剧集目录；建议为每部剧单独建目录")
-    elif show_dir.name != folder_target.name:
+    elif not blocked and show_dir.name != folder_target.name:
         items.append({
             "kind": "folder",
             "label": "剧集目录",
@@ -668,7 +679,8 @@ def _plan_tv(title, episodes):
             files.append({"path": str(old), "new_name": old.name, "episode": 0,
                           "season": season, "unknown": True, "target_dir": str(cur_dir)})
             continue
-        new_name = episode_file_name(series, season, number, ep.get("title"), old.suffix)
+        new_name = old.name if out_of_source else episode_file_name(
+            series, season, number, ep.get("title"), old.suffix)
         # 标题里标点/空格写法不同（刮削入库时会规范化）不算不符合规则，保留原文件名
         if new_name != old.name and _same_name(Path(new_name).stem, old.stem):
             new_name = old.name
@@ -782,6 +794,9 @@ def _plan_movie(title, files):
     flatten = bool(folder_dir and source_root and not bare
                    and _norm(folder_dir.parent) != _norm(source_root))
     base = source_root if (flatten or bare) else (folder_dir.parent if folder_dir else None)
+    # 影片位于数据源之外时，目标目录一律锚定数据源根，禁止写到挂载盘上层。
+    if source_root and folder_dir and not within(folder_dir, source_root):
+        base = source_root
     folder_target = (base / show) if base else None
 
     # 一个目录里混着多部电影时，绝不能把整个目录改名成当前这部：
@@ -955,9 +970,30 @@ def _plan_movie(title, files):
 
 def build_plan(media_id):
     title, files = _load(media_id)
-    if title.get("media_type") == "movie":
-        return _plan_movie(title, files)
-    return _plan_tv(title, files)
+    plan = _plan_movie(title, files) if title.get("media_type") == "movie" else _plan_tv(title, files)
+    # 最后一道边界：任何越出数据源的操作都不允许进入预览/执行列表。
+    root = title.get("source_path")
+    if root:
+        kept = []
+        dropped = 0
+        for item in plan.get("items") or []:
+            target = item.get("target")
+            if target and not within(target, root):
+                dropped += 1
+                continue
+            kept.append(item)
+        if dropped:
+            plan["items"] = kept
+            plan.setdefault("warnings", []).append(
+                f"已跳过 {dropped} 项目标位于数据源之外的整理操作")
+        plan["season_dirs"] = {
+            directory: number for directory, number in (plan.get("season_dirs") or {}).items()
+            if within(directory, root)
+        }
+        for f in plan.get("files") or []:
+            if not within(f.get("target_dir"), root):
+                f["target_dir"] = str(root)
+    return plan
 
 
 def check_media(media_id):

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from config import DATA_DIR
 from db import connect, now
+from path_guard import within
 
 PEOPLE_DIR = DATA_DIR / "artwork" / "people"
 NFO_BACKUP_DIR = DATA_DIR / "backups" / "nfo"
@@ -31,6 +32,10 @@ def _media_root(media_type, media_id):
     if not source or not f or not f["path"]:
         return None, None
     sample = Path(f["path"])
+    source_root = Path(source["path"])
+    # 文件不在数据源内时不要把图片写到挂载盘根，统一回落到数据源根。
+    if not within(sample, source_root):
+        return source_root, sample
     # Movie: the file's own parent is the title directory.
     if media_type == "movie":
         root = sample.parent
@@ -38,14 +43,19 @@ def _media_root(media_type, media_id):
         # TV: step up past season folders *and* 网盘合集常见的按集数分区目录
         # （Season 01 (0001-0061) / 普码 1123-1173 / 海贼王…( 1-1122 )），
         # 否则海报会被写进季目录里，Emby 读不到。
+        # 上溯必须止于数据源根，否则会误把 /Volumes/Media4T 当成剧集目录，
+        # 把 poster.jpg / seasonNN-poster.jpg 直接丢在挂载盘根。
         from video_scanner import _dir_episode_info
         root = sample.parent
         for _ in range(3):
             season_number, episode_range = _dir_episode_info(root.name)
             if season_number is None and episode_range is None:
                 break
-            root = root.parent
-    return root, sample
+            parent = root.parent
+            if not within(parent, source_root):
+                break
+            root = parent
+    return root if within(root, source_root) else source_root, sample
 
 
 def _atomic_write(path: Path, content: bytes):
@@ -91,9 +101,12 @@ def download_image(url, dest: Path, provider=None, overwrite=False):
     return True
 
 
-def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=False, provider=None):
+def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=False,
+                 provider=None, people_dir=None):
     """Download poster/fanart/banner/season posters/episode thumbs + people photos.
 
+    ``people_dir`` 指定演员照片的落盘目录；默认仍写全局共享目录。
+    ``images_requested['people'] = False`` 可只补艺术图、不抓演员照。
     Returns ``{"written": [...], "bytes": int, "people": int}``.
     """
     root, sample = _media_root(media_type, media_id)
@@ -212,20 +225,22 @@ def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=
             for still, dest in pending_thumbs:
                 fetch(still, dest)
 
-    # People photos -> shared directory; record profile_path in credits (M2-3).
+    # People photos -> shared directory (or a per-title folder); record profile_path.
     credits = detail.get("credits") or {}
-    PEOPLE_DIR.mkdir(parents=True, exist_ok=True)
-    for person in list(credits.get("cast") or [])[:30] + list(credits.get("crew") or [])[:10]:
-        name = person.get("name")
-        ppath = person.get("profile_path")
-        if not name or not ppath:
-            continue
-        h = hashlib.md5(name.encode("utf-8")).hexdigest()[:16]
-        dest = PEOPLE_DIR / f"{h}.jpg"
-        url = ppath if ppath.startswith("http") else "https://image.tmdb.org/t/p/w185" + ppath
-        if download_image(url, dest, provider, overwrite):
-            person["_local_profile"] = str(dest)
-            result["people"] += 1
+    people_root = Path(people_dir) if people_dir else PEOPLE_DIR
+    if wanted("people"):
+        people_root.mkdir(parents=True, exist_ok=True)
+        for person in list(credits.get("cast") or [])[:30] + list(credits.get("crew") or [])[:10]:
+            name = person.get("name")
+            ppath = person.get("profile_path")
+            if not name or not ppath:
+                continue
+            h = hashlib.md5(name.encode("utf-8")).hexdigest()[:16]
+            dest = people_root / f"{h}.jpg"
+            url = ppath if ppath.startswith("http") else "https://image.tmdb.org/t/p/w185" + ppath
+            if download_image(url, dest, provider, overwrite):
+                person["_local_profile"] = str(dest)
+                result["people"] += 1
 
     # Record images in DB.
     with connect() as conn:

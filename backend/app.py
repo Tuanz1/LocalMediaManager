@@ -29,7 +29,7 @@ from scrapers import get_scraper, list_providers
 from tasks import manager
 
 init_db()
-app = FastAPI(title="Emby Media Manager", version="0.1.0")
+app = FastAPI(title="Emby Media Manager", version="0.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -599,6 +599,7 @@ def tv_tree(show_id: int):
                 "season_number": sn, "episode_number": en,
                 "title": m.get("title") or f"第 {en} 集",
                 "rel_path": "", "resolution": "", "format": "", "codec": "",
+                "air_date": m.get("air_date") or "",
                 "duration": 0, "scraped": 0, "has_nfo": 0, "has_subtitle": 0,
                 "missing": True,
             })
@@ -771,6 +772,34 @@ def _lazy_stream_info(item):
         return {}
 
 
+# 详情首次打开时的惰性补探：放到后台线程，避免 4K 文件 ffprobe 阻塞响应。
+# 用集合去重，防止快速切换栏目反复点开同一条目时重复起线程探同一个文件。
+_lazy_probe_scheduled = set()
+_lazy_probe_lock = __import__("threading").Lock()
+
+
+def _schedule_lazy_probe(item):
+    file_id = item.get("id")
+    if not file_id:
+        return
+    with _lazy_probe_lock:
+        if file_id in _lazy_probe_scheduled:
+            return
+        _lazy_probe_scheduled.add(file_id)
+
+    def worker():
+        try:
+            _lazy_stream_info(dict(item))
+        except Exception:  # noqa: BLE001 后台补探失败不影响详情
+            pass
+        finally:
+            with _lazy_probe_lock:
+                _lazy_probe_scheduled.discard(file_id)
+
+    __import__("threading").Thread(target=worker, daemon=True,
+                                   name=f"lazy-probe-{file_id}").start()
+
+
 @app.get("/api/media/{media_id}")
 def media_detail(media_id: int):
     with connect() as conn:
@@ -806,16 +835,13 @@ def media_detail(media_id: int):
             item["stream_info"] = parsed_info
             item["stream_probed"] = bool(raw)
 
-    # 电影（一般单文件）首次打开时还没探测过，就地补探一条并写回，免得整屏「未知」。
-    # 只探一条：4K 文件单次 ffprobe 数秒，探多了详情页会明显卡住。
+    # 电影首次打开未探测过的文件：交给后台线程补探并写库，详情接口立即返回。
+    # 4K 文件单次 ffprobe 可达数秒，同步探会明显卡住详情；后台探完下次打开即为完整信息。
     if data.get("media_type") == "movie":
         pending = [f for f in data["files"]
                    if not f.get("stream_probed") or not f.get("duration")]
         if pending:
-            info = _lazy_stream_info(pending[0])
-            if info is not None:
-                pending[0]["stream_info"] = info
-                pending[0]["stream_probed"] = True
+            _schedule_lazy_probe(pending[0])
     with connect() as conn:
         data["images"] = [row_to_dict(r) for r in conn.execute(
             "SELECT * FROM media_images WHERE owner_type='title' AND owner_id=?", (media_id,)
@@ -975,11 +1001,15 @@ def credit_photo(credit_id: int):
         if raw:
             local = Path(raw)
             if local.is_absolute() and local.is_file():
-                # 只允许读取应用数据目录里的头像文件，避免任意路径读取
+                # 只允许读取应用数据目录或已登记资源目录里的头像文件
+                allowed = [DATA_DIR.resolve()]
+                with connect() as conn:
+                    allowed += [Path(r["path"]).resolve() for r in conn.execute("SELECT path FROM sources")]
                 try:
-                    local.resolve().relative_to(DATA_DIR.resolve())
-                    return FileResponse(local, media_type="image/jpeg", headers=IMAGE_HEADERS)
-                except ValueError:
+                    resolved = local.resolve()
+                    if any(resolved == root or root in resolved.parents for root in allowed):
+                        return FileResponse(local, media_type="image/jpeg", headers=IMAGE_HEADERS)
+                except (OSError, ValueError):
                     pass
             elif not local.is_absolute():
                 url = "https://image.tmdb.org/t/p/w185/" + raw.lstrip("/")
@@ -1398,6 +1428,50 @@ def episode_audit_run():
         "episode_audit",
         lambda report, cancelled: video_audit.audit_tv_episodes(report, cancelled),
     )}
+
+
+class MediaArtworkIn(BaseModel):
+    kind: str  # cast=演员照片 / art=海报、艺术图、季海报与剧照
+
+
+class MediaDeleteIn(BaseModel):
+    confirm: str = ""
+
+
+@app.post("/api/media/{media_id}/refresh")
+def media_refresh(media_id: int):
+    """单条刷新：重新读取当前目录并按 ffprobe 回填技术信息。"""
+    import media_actions
+    task_id = manager.run(
+        "media_refresh",
+        lambda report, cancelled: media_actions.refresh_title(media_id, report, cancelled),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/media/{media_id}/artwork/fill")
+def media_artwork_fill(media_id: int, body: MediaArtworkIn):
+    """按条目已确认的刮削源补齐演员照片或艺术图。"""
+    import media_actions
+    if body.kind not in ("cast", "art"):
+        raise HTTPException(400, "kind 只能是 cast 或 art")
+    task_id = manager.run(
+        "media_artwork",
+        lambda report, cancelled: media_actions.fill_artwork(media_id, body.kind, report, cancelled),
+    )
+    return {"task_id": task_id}
+
+
+@app.post("/api/media/{media_id}/delete-files")
+def media_delete_files(media_id: int, body: MediaDeleteIn):
+    """删除单个影视条目：目录移入废纸篓并清理索引，需显式输入「删除」。"""
+    import media_actions
+    try:
+        return media_actions.delete_title_media(media_id, body.confirm)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"删除失败：{exc}")
 
 
 @app.get("/api/video/technical/coverage")
@@ -1973,6 +2047,29 @@ class NamingApplyIn(BaseModel):
     paths: list[str] = []  # 空 = 全部；否则只处理这些当前路径
 
 
+@app.get("/api/naming/batch")
+def media_naming_batch(media_type: str = ""):
+    """一次算出所有条目的命名合规状态，避免列表逐条请求拖慢切换栏目。
+
+    返回 ``{"status": {id: bool}}``，true=合规。只处理已刮削条目。
+    """
+    import video_naming
+    with connect() as conn:
+        sql = "SELECT id FROM media_titles WHERE scraped=1"
+        args = []
+        if media_type in ("movie", "tv"):
+            sql += " AND media_type=?"
+            args.append(media_type)
+        ids = [r["id"] for r in conn.execute(sql, args).fetchall()]
+    status = {}
+    for mid in ids:
+        try:
+            status[str(mid)] = bool(video_naming.check_media(mid)["ok"])
+        except Exception:  # noqa: BLE001 单条失败按合规处理，不误标黄色
+            status[str(mid)] = True
+    return {"status": status}
+
+
 @app.get("/api/media/{media_id}/naming")
 def media_naming_check(media_id: int):
     """Check whether the title's folder/file names follow Emby conventions."""
@@ -2144,6 +2241,123 @@ def ingest_prepare_scrape(item_id: int):
 def ingest_skip(body: IngestIdsIn):
     import ingest
     return ingest.skip_items(body.ids)
+
+
+# ---------------------------------------------------------------- 整理 v2
+@app.post("/api/ingest/v2/search")
+def ingest_v2_search(body: dict):
+    import ingest_v2
+    try:
+        return ingest_v2.search_titles(
+            body.get("query") or "", body.get("kind") or "tv", body.get("year") or "")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"搜索失败：{exc}")
+
+
+@app.get("/api/ingest/v2/season-episodes")
+def ingest_v2_season_episodes(tmdb_id: str = ""):
+    """某一部剧在 TMDB 里每季有多少集，用于「只比缺集」的确认步骤。"""
+    import ingest_v2
+    try:
+        return ingest_v2.season_episode_counts(tmdb_id)
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"读取季集数失败：{exc}")
+
+
+@app.get("/api/ingest/v2/collection/{item_id}")
+def ingest_v2_collection(item_id: int):
+    """系列合集拆出的子条目：逐条改名、刮削、迁移。"""
+    import ingest_v2
+    try:
+        return ingest_v2.collection_rows(item_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"读取合集失败：{exc}")
+
+
+@app.get("/api/ingest/v2/{item_id}/inspect")
+def ingest_v2_inspect(item_id: int):
+    """电影：探测全部视频并给出「多版本 / 合集」判定；节目：季组+来源+集矩阵。"""
+    import ingest_v2
+    try:
+        item = ingest_v2._item(item_id)
+        if item.get("kind") == "tv":
+            return ingest_v2.tv_groups(item_id)
+        if item.get("kind") == "music":
+            # 音乐走 v1 的迁移链路（标签/歌词/刮削），不要让前端误进电影工作台。
+            return {"item_id": item_id, "kind": "music", "hint": {
+                "title": item.get("clean_title") or item.get("title_guess") or item.get("name") or "",
+                "year": item.get("year") or "",
+            }, "videos": [], "groups": []}
+        return ingest_v2.inspect_movie(item_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"探测失败：{exc}")
+
+
+@app.post("/api/ingest/v2/{item_id}/plan")
+def ingest_v2_plan(item_id: int, body: dict):
+    import ingest_v2
+    try:
+        return ingest_v2.save_plan(item_id, body or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/ingest/v2/{item_id}/preview")
+def ingest_v2_preview(item_id: int, body: dict):
+    import ingest_v2
+    try:
+        return ingest_v2.preview(item_id, body or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/ingest/v2/{item_id}/apply")
+def ingest_v2_apply(item_id: int, body: dict):
+    import ingest_v2
+    try:
+        if body:
+            ingest_v2.save_plan(item_id, body)
+        return ingest_v2.apply_plan(item_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"执行失败：{exc}")
+
+
+@app.post("/api/ingest/v2/collection/{parent_id}/apply")
+def ingest_v2_collection_apply(parent_id: int, body: dict):
+    """系列合集：一次确认后把选中的所有影片按各自计划迁移。"""
+    import ingest_v2
+    rows = body.get("items") or []
+    if not rows:
+        raise HTTPException(400, "没有选中要迁移的影片")
+    results, ok_count = [], 0
+    for row in rows:
+        child_id = int(row.get("id") or 0)
+        if not child_id:
+            continue
+        try:
+            ingest_v2.save_plan(child_id, row)
+            res = ingest_v2.apply_plan(child_id)
+            results.append({
+                "id": child_id, "ok": res["ok"], "summary": res["summary"],
+                "target_root": res["target_root"], "errors": res["errors"],
+            })
+            ok_count += 1 if res["ok"] else 0
+        except Exception as exc:  # noqa: BLE001 单片失败不中断其余影片
+            results.append({"id": child_id, "ok": False, "error": str(exc)[:200]})
+    return {"results": results, "moved": ok_count, "total": len(rows),
+            "summary": f"已迁移 {ok_count}/{len(rows)} 部"}
 
 
 if FRONTEND_DIST.is_dir():
