@@ -1,11 +1,15 @@
-"""Disk-backed 7-day cache for provider detail payloads."""
+"""Disk-backed 7-day cache for provider detail payloads, with an in-memory LRU."""
 import json
+import threading
 import time
 
 from config import DATA_DIR
 
 CACHE_DIR = DATA_DIR / "cache" / "video_provider"
 CACHE_TTL = 7 * 24 * 3600  # 7 days
+_MEMORY_MAX = 256
+_MEMORY: dict[str, tuple[float, object]] = {}
+_LOCK = threading.Lock()
 
 
 def _path(key):
@@ -13,15 +17,30 @@ def _path(key):
     return CACHE_DIR / f"{safe}.json"
 
 
+def _remember(key, value):
+    with _LOCK:
+        if key in _MEMORY:
+            _MEMORY.pop(key)
+        elif len(_MEMORY) >= _MEMORY_MAX:
+            _MEMORY.pop(next(iter(_MEMORY)))
+        _MEMORY[key] = (time.time(), value)
+
+
 def cache_get(key):
-    """Read a cached payload if it is younger than CACHE_TTL, else None."""
+    """Return a cached payload if fresh; serve from memory before touching disk."""
+    with _LOCK:
+        hit = _MEMORY.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL:
+        return hit[1]
     try:
         payload = json.loads(_path(key).read_text(encoding="utf-8"))
         if time.time() - payload.get("_cached_at", 0) > CACHE_TTL:
             return None
-        return payload.get("data")
+        value = payload.get("data")
     except Exception:
         return None
+    _remember(key, value)
+    return value
 
 
 def cache_set(key, value):
@@ -33,3 +52,4 @@ def cache_set(key, value):
         )
     except Exception:
         pass
+    _remember(key, value)

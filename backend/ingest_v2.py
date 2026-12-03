@@ -17,10 +17,12 @@ import os
 import re
 import shutil
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from config import VIDEO_EXTENSIONS
 from db import connect
+from file_ops import Progress, trash_paths
 from ingest import (
     _ensure_intake_source, _natural_key, _numeric_episode_signals,
     _register_intake_media, diff_provider, get_config,
@@ -47,6 +49,46 @@ _HDR_SCORE = (("dolby vision", 15), ("dovi", 15), ("hdr10+", 14), ("hdr", 12))
 
 # ffprobe 一个 4K 文件要 1–3 秒，矩阵里同一文件会被重复问很多次，按 mtime 缓存。
 _PROBE_CACHE: dict[tuple[str, float], dict] = {}
+# 同一个文件在探测 / 组计划 / 删除清单里会被 stat 多次；网盘挂载时每次 stat
+# 都是一次远端往返，所以整轮扫描共享一份 (size, mtime)。
+_STAT_CACHE: dict[str, tuple[int, float]] = {}
+# 字幕/NFO 附带计划原先对每个视频重复 iterdir 同一目录；改为一次 scandir 复用。
+_DIR_ENTRIES: dict[str, tuple[tuple[str, bool, str], ...]] = {}
+
+
+def _stat(path: Path) -> tuple[int, float]:
+    key = str(path)
+    cached = _STAT_CACHE.get(key)
+    if cached is None:
+        try:
+            st = path.stat()
+            cached = (st.st_size, st.st_mtime)
+        except OSError:
+            cached = (0, 0.0)
+        if len(_STAT_CACHE) > 8000:
+            _STAT_CACHE.clear()
+        _STAT_CACHE[key] = cached
+    return cached
+
+
+def _clear_scan_caches() -> None:
+    _DIR_ENTRIES.clear()
+
+
+def _dir_entries(path: Path) -> tuple[tuple[str, bool, str], ...]:
+    key = str(path)
+    cached = _DIR_ENTRIES.get(key)
+    if cached is None:
+        try:
+            with os.scandir(path) as it:
+                cached = tuple(
+                    (entry.name, entry.is_file(), Path(entry.name).suffix.lower())
+                    for entry in it if not entry.name.startswith(".")
+                )
+        except OSError:
+            cached = ()
+        _DIR_ENTRIES[key] = cached
+    return cached
 
 
 def _now() -> str:
@@ -56,9 +98,8 @@ def _now() -> str:
 # ---------------------------------------------------------------- 探测
 
 def _probe(path: Path) -> dict:
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
+    size, mtime = _stat(path)
+    if not mtime:
         return {}
     key = (str(path), mtime)
     if key in _PROBE_CACHE:
@@ -110,10 +151,7 @@ def quality_score(probe: dict) -> int:
 
 def _video_row(path: Path, root: Path, with_probe: bool = True) -> dict:
     probe = _probe(path) if with_probe else {}
-    try:
-        size = path.stat().st_size
-    except OSError:
-        size = 0
+    size, _ = _stat(path)
     try:
         rel = str(path.relative_to(root))
     except ValueError:
@@ -163,14 +201,33 @@ def _walk_videos(root: Path, limit: int = 3000) -> list[Path]:
     if root.is_file():
         return [root] if root.suffix.lower() in VIDEO_EXTENSIONS else []
     found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-        for name in filenames:
-            if name.startswith(".") or not name.lower().endswith(tuple(VIDEO_EXTENSIONS)):
+    suffixes = tuple(VIDEO_EXTENSIONS)
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        # 先处理文件再入栈目录，保证达到 limit 时顺序与旧的 os.walk 基本一致。
+        for entry in entries:
+            if not entry.is_file() or entry.name.startswith("."):
                 continue
-            found.append(Path(dirpath) / name)
+            if not entry.name.lower().endswith(suffixes):
+                continue
+            path = Path(entry.path)
+            try:
+                st = entry.stat()
+                _STAT_CACHE[str(path)] = (st.st_size, st.st_mtime)
+            except OSError:
+                _STAT_CACHE[str(path)] = (0, 0.0)
+            found.append(path)
             if len(found) >= limit:
                 return found
+        for entry in reversed(entries):
+            if entry.is_dir() and not entry.name.startswith("."):
+                stack.append(Path(entry.path))
     return found
 
 
@@ -229,15 +286,17 @@ def season_episode_counts(tmdb_id: str) -> dict:
     provider = active_provider(get_settings())
     if not provider:
         raise RuntimeError("没有可用的影视刮削源（请先在设置里配置 TMDB Key）")
-    detail = provider.detail(tmdb_id, "tv") or {}
+    # TMDB 提供轻量季集摘要：冷缓存时不必为了一个 episode_count 拉完整详情。
+    if hasattr(provider, "season_counts"):
+        detail = provider.season_counts(tmdb_id) or {}
+    else:
+        detail = provider.detail(tmdb_id, "tv") or {}
     seasons = {}
     for season in detail.get("seasons") or []:
         try:
             number = int(season.get("season_number"))
         except (TypeError, ValueError):
             continue
-        # provider 会把每季换成 /tv/{id}/season/{n} 的响应，那里没有 episode_count，
-        # 真实集数要看 episodes 数组长度。
         count = int(season.get("episode_count") or 0) or len(season.get("episodes") or [])
         seasons[number] = {
             "episodes": count,
@@ -309,6 +368,7 @@ def _strip_leading_tag(value: str) -> str:
     return value
 
 
+@lru_cache(maxsize=8192)
 def _clean_hint(text: str) -> str:
     """把目录名清洗成能直接丢给 TMDB 的搜索词。
 
@@ -330,6 +390,7 @@ def _clean_hint(text: str) -> str:
     return value.strip() or raw.strip()
 
 
+@lru_cache(maxsize=8192)
 def _flat(text: str) -> str:
     return re.sub(r"[\s\W_]+", "", str(text or "")).lower()
 
@@ -341,7 +402,8 @@ def _title_matches(title: str, name: str) -> bool:
         return False
     if a in b or b in a:
         return True
-    return any(a[i:i + 2] in b for i in range(len(a) - 1))
+    b_bigrams = {b[i:i + 2] for i in range(len(b) - 1)}
+    return any(a[i:i + 2] in b_bigrams for i in range(len(a) - 1))
 
 
 def _pick_hint_title(item: dict) -> str:
@@ -418,7 +480,7 @@ def inspect_movie(item_id: int) -> dict:
 
     # 同一部：时长接近 + 标题主干一致（去掉分辨率/编码等噪声后比较）
     def core(name: str) -> str:
-        text = parse_video_name(name).get("title") or Path(name).stem
+        text = _cached_parse_video_name(name).get("title") or Path(name).stem
         return re.sub(r"[\s._\-]*(2160p|1080p|720p|uhd|bluray|remux|web[-.]?dl|x265|x264|hevc)\b.*", "", text, flags=re.I).strip().lower()
 
     cores = {core(r["file"]) for r in rows}
@@ -631,10 +693,23 @@ _LANG_LABEL = {
 }
 
 
+@lru_cache(maxsize=8192)
 def _variant_tag(filename: str) -> str:
     """从文件名尾部认出版本标记（-CH / -JP / 国语 / 简繁…）。"""
     tags = [m.group("tag") for m in _VARIANT_TAG.finditer(Path(filename).stem)]
     return tags[-1] if tags else ""
+
+
+@lru_cache(maxsize=8192)
+def _cached_dir_episode_info(part: str):
+    """季目录判定：同一目录会被同季上百个文件反复问，缓存结果。"""
+    return _dir_episode_info(part)
+
+
+@lru_cache(maxsize=16384)
+def _cached_parse_video_name(name: str) -> dict:
+    """文件名解析：约 40 条正则，批量扫描时按文件名缓存。"""
+    return parse_video_name(name)
 
 
 def _split_variant_sources(group: dict) -> None:
@@ -652,7 +727,9 @@ def _split_variant_sources(group: dict) -> None:
             continue
         buckets: dict[str, list] = {}
         for row in files:
-            buckets.setdefault(_variant_tag(row["file"]), []).append(row)
+            tag = _variant_tag(row["file"])
+            row["variant"] = tag
+            buckets.setdefault(tag, []).append(row)
         if len(buckets) <= 1:
             out[src["key"]] = src
             continue
@@ -706,7 +783,7 @@ def tv_groups(item_id: int) -> dict:
         parts = Path(rel).parts[:-1]
         season_dir = ""
         for part in parts:
-            dir_season, _ = _dir_episode_info(str(part))
+            dir_season, _ = _cached_dir_episode_info(str(part))
             if dir_season is not None:
                 season_dir = part
         top_dir = str(parts[0]) if parts else ""
@@ -718,7 +795,7 @@ def tv_groups(item_id: int) -> dict:
         # 与条目同名的多余嵌套层（下载工具解压时常见）也一并压平到 root。
         if top_dir and key == top_dir and (_LANG_DIR.match(top_dir) or _flat(top_dir) == _flat(item["name"])):
             key = "root"
-        dir_season, _ = _dir_episode_info(key)
+        dir_season, _ = _cached_dir_episode_info(key)
         default_label = key if key != "root" else f"第 {season or 1} 季"
         group = groups.setdefault(key, {
             "key": key,
@@ -763,7 +840,7 @@ def tv_groups(item_id: int) -> dict:
         for source in group["sources"].values():
             files = sorted(source["files"], key=lambda f: (f["episode"] or 9999, f["file"]))
             scores = [f["score"] for f in files if f["score"]]
-            tags = {_variant_tag(f["file"]) for f in files if f["file"]}
+            tags = {(f.get("variant") or _variant_tag(f["file"])) for f in files if f["file"]}
             tag = tags.pop() if len(tags) == 1 else ""
             label = source["label"]
             # 根目录直接放文件时目录名没有信息量，用文件名里的音轨标记当来源名
@@ -927,6 +1004,7 @@ def _tv_target_path(plan: dict, season_number: int, pick: dict) -> Path:
 
 def build_ops(item: dict, plan: dict) -> dict:
     """把计划翻译成「源 → 目标」操作清单 + 删除清单，用于预览和执行。"""
+    _clear_scan_caches()
     config = get_config()
     root = Path(item["download_dir"])
     ops: list[dict] = []
@@ -981,8 +1059,8 @@ def build_ops(item: dict, plan: dict) -> dict:
         if str(video) in chosen:
             continue
         if plan.get("unselected") == "delete":
-            deletes.append({"path": str(video), "size": video.stat().st_size if video.exists() else 0,
-                            "reason": "未采用的来源"})
+            size, _ = _stat(video)
+            deletes.append({"path": str(video), "size": size, "reason": "未采用的来源"})
         else:
             skipped.append({"path": str(video), "reason": "未采用的来源，保留在下载目录"})
     show = _show_folder_name(plan["title"], plan["year"])
@@ -1064,22 +1142,16 @@ def _sidecar_roots(src: Path) -> list[Path]:
     只看 src.parent 会把整季外挂字幕漏掉。
     """
     roots = [src.parent]
-    try:
-        children = [p for p in src.parent.iterdir()
-                    if p.is_dir() and not p.name.startswith(".")]
-    except OSError:
-        return roots
+    parent = src.parent
+    children = [parent / name for name, is_file, _ in _dir_entries(parent) if not is_file]
     for child in children:
         roots.append(child)
         if _SUB_DIR_HINT.search(child.name):
-            try:
-                roots.extend(p for p in child.iterdir()
-                             if p.is_dir() and not p.name.startswith("."))
-            except OSError:
-                pass
+            roots.extend(child / name for name, is_file, _ in _dir_entries(child) if not is_file)
     return roots
 
 
+@lru_cache(maxsize=8192)
 def _lang_extra(name: str) -> str:
     """从 xxx.sc.ass / xxx.zh-Hans.srt 里取出语言后缀，拼回目标文件名。"""
     stem = Path(name).stem
@@ -1096,20 +1168,16 @@ def _sidecar_plan(src: Path, final: Path, episode: int = 0,
     再按集号匹配子目录里的外挂字幕（字幕组不同、文件名完全不同也能带上）。
     """
     stem = src.stem
-    info = parse_video_name(src.name)
+    info = _cached_parse_video_name(src.name)
     src_show = _title_key(info.get("show_hint") or info.get("title") or "")
     prefix_hits: list[tuple[Path, str]] = []
     episode_hits: list[tuple[Path, str]] = []
     seen: set[str] = set()
     for root in _sidecar_roots(src):
-        try:
-            entries = list(root.iterdir())
-        except OSError:
-            continue
-        for side in entries:
-            if not side.is_file() or side == src:
+        for name, is_file, suffix in _dir_entries(root):
+            side = root / name
+            if not is_file or side == src:
                 continue
-            suffix = side.suffix.lower()
             if suffix not in SIDECAR_SUFFIXES:
                 continue
             if subtitles_only and suffix not in _SUBTITLE_SUFFIXES:
@@ -1124,7 +1192,7 @@ def _sidecar_plan(src: Path, final: Path, episode: int = 0,
                 continue
             if not episode or suffix not in _SUBTITLE_SUFFIXES:
                 continue
-            ep_info = parse_video_name(side.name)
+            ep_info = _cached_parse_video_name(side.name)
             if int(ep_info.get("episode") or 0) != episode:
                 continue
             show = _title_key(ep_info.get("show_hint") or ep_info.get("title") or "")
@@ -1138,10 +1206,7 @@ def _sidecar_plan(src: Path, final: Path, episode: int = 0,
     # 电影文件夹里只有一个视频时，`字幕.ass` / `subtitle.srt` 这种通用名肯定是它的字幕；
     # 多视频目录不猜，避免把别人的字幕搬走。
     if episode == 0 and not subtitles_only:
-        try:
-            siblings = [p for p in src.parent.iterdir() if p.is_file()]
-        except OSError:
-            siblings = []
+        siblings = [src.parent / name for name, is_file, _ in _dir_entries(src.parent) if is_file]
         videos_here = [p for p in siblings if p.suffix.lower() in VIDEO_EXTENSIONS]
         if len(videos_here) == 1:
             for side in siblings:
@@ -1252,15 +1317,33 @@ def _scrape_after_apply(plan: dict, media_id: int) -> tuple[bool, str]:
         return False, f"刮削失败：{str(exc)[:120]}"
 
 
-def apply_plan(item_id: int) -> dict:
+def apply_plan(item_id: int, report=None, cancelled=None, precomputed: dict | None = None) -> dict:
+    """执行整理计划。
+
+    ``report`` 上报 ``(done, total, message)``；``cancelled`` 是协作式取消回调；
+    ``precomputed`` 可复用前端已经看过的预览结果，避免再次全量扫描目录。
+    """
     item = _item(item_id)
     plan = item.get("plan") or {}
     if not plan:
         raise ValueError("还没有可执行的计划，请先完成整理步骤")
-    result = build_ops(item, plan)
+    result = precomputed or build_ops(item, plan)
+    ops = result.get("ops") or []
+    deletes = result.get("deletes") or []
+    move_total, delete_total = len(ops), len(deletes)
+    total = max(1, move_total + delete_total + 1)
     moved, deleted, errors = 0, 0, []
     notes: list[str] = []
-    for op in result["ops"]:
+
+    def phase(done: int, message: str) -> None:
+        if report:
+            report(done=min(done, total), total=total, message=message)
+
+    phase(0, "准备迁移…")
+    for index, op in enumerate(ops, 1):
+        if cancelled and cancelled():
+            errors.append("任务已取消")
+            break
         src = Path(op["src"])
         if not src.exists():
             errors.append(f"{src.name}：源文件已不存在")
@@ -1274,16 +1357,28 @@ def apply_plan(item_id: int) -> dict:
             moved += 1
         except OSError as exc:
             errors.append(f"{src.name}：{exc}")
-    for entry in result["deletes"]:
-        path = Path(entry["path"])
-        if not path.exists():
-            continue
-        try:
-            path.unlink()
-            deleted += 1
-        except OSError as exc:
-            errors.append(f"{path.name}：{exc}")
+        if index % 5 == 0 or index == move_total:
+            phase(moved, f"迁移文件 {moved}/{move_total}…")
 
+    if not (cancelled and cancelled()):
+        def delete_report(done=None, total=None, message=None):
+            phase(move_total + int(done or 0), f"移到废纸篓 {done}/{delete_total}…")
+
+        # 网盘/网络挂载并发 trash 容易触发远端风控，显式标为云盘的源退化为串行。
+        workers = 1 if int(item.get("is_cloud") or 0) else 4
+        trashed = trash_paths(
+            [entry["path"] for entry in deletes],
+            report=delete_report if delete_total else None,
+            cancelled=cancelled,
+            total=delete_total,
+            workers=workers,
+            label="移到废纸篓",
+            before={"item_id": item_id, "kind": plan.get("kind") or ""},
+        )
+        deleted = trashed["deleted"]
+        errors.extend(f"{Path(p).name}：{reason}" for p, reason in trashed["errors"])
+
+    phase(move_total + delete_total, "登记媒体…")
     media_id = 0
     scrape_note = ""
     # 用工作台里用户确认过的 TMDB 标题登记，别回退到下载目录的原始名。
@@ -1317,6 +1412,9 @@ def apply_plan(item_id: int) -> dict:
             (status, media_id or (item.get("media_id") or 0), str(target_root),
              choice_json, "；".join(errors)[:400], _now(), item_id),
         )
+    summary = (f"已迁移 {moved} 个文件" + (f"，{deleted} 个未采用来源已移入废纸篓" if deleted else "")
+               + (f"；{scrape_note}" if scrape_note else ""))
+    phase(total, summary)
     return {
         "ok": not errors or moved > 0,
         "moved": moved,
@@ -1326,6 +1424,5 @@ def apply_plan(item_id: int) -> dict:
         "target_root": str(target_root),
         "media_id": media_id,
         "scrape": scrape_note,
-        "summary": (f"已迁移 {moved} 个文件" + (f"，删除 {deleted} 个" if deleted else "")
-                    + (f"；{scrape_note}" if scrape_note else "")),
+        "summary": summary,
     }

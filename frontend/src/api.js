@@ -142,7 +142,9 @@ export const api = {
   ingestV2Plan: (id, body) => request(`/api/ingest/v2/${id}/plan`, { method: 'POST', body }),
   ingestV2Preview: (id, body) => request(`/api/ingest/v2/${id}/preview`, { method: 'POST', body }),
   ingestV2Apply: (id, body) => request(`/api/ingest/v2/${id}/apply`, { method: 'POST', body }),
+  ingestV2ApplyTask: (id, body) => request(`/api/ingest/v2/${id}/apply-task`, { method: 'POST', body }),
   ingestV2CollectionApply: (id, body) => request(`/api/ingest/v2/collection/${id}/apply`, { method: 'POST', body }),
+  ingestV2CollectionApplyTask: (id, body) => request(`/api/ingest/v2/collection/${id}/apply-task`, { method: 'POST', body }),
 }
 
 // 影视重复删除的确认偏好与音乐删除分开，避免音乐端勾选后影视删除被跳过确认

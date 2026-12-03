@@ -6,6 +6,7 @@ layer (M2-3/M2-5). It never mutates the database.
 import json
 import re
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from db import connect, get_settings, row_to_dict
 from video_scanner import normalize_title, parse_tv_path
@@ -18,24 +19,50 @@ PUNCT = re.compile(r"[！？：；（）【】《》〈〉「」『』“”‘�
 BRACKET_TAG_RE = re.compile(r"[\[【［〔〖]([^\]】］〕〗]*)[\]】］〕〗]")
 BRACKET_CHARS_RE = re.compile(r"[\[\]【】［］〔〕〖〗]")
 
+# 原先每个标题要对 20+ 个 token 逐个 re.sub；合并为单条 alternation 后一次扫描完成。
+# 长词放前面，保证 hdr10 先于 hdr、eac3 先于 ac3 命中（\b 本身也保证边界）。
+_VIDEO_TECH_TOKENS = (
+    "2160p", "1080p", "720p", "480p", "hdr10", "bluray", "bdrip", "web-dl",
+    "webdl", "webrip", "hdtv", "remux", "remastered", "x264", "x265", "h264",
+    "h265", "hevc", "4k", "hdr", "dv",
+)
+_SEARCH_TECH_TOKENS = (
+    "2160p", "1080p", "720p", "480p", "hdr10", "bluray", "bdrip", "web-dl",
+    "webdl", "webrip", "hdtv", "remux", "truehd", "atmos", "dtshd", "eac3",
+    "flac", "mp3", "ac3", "dts", "ddp", "4k", "hdr", "x264", "x265", "h264",
+    "h265", "hevc", "aac",
+)
+_DOTS_RE = re.compile(r"[._]+")
+_SPACES_RE = re.compile(r"\s+")
+_YEAR_PAREN_RE = re.compile(r"[（(]\s*(?:19|20)\d{2}\s*[)）]")
+_EMPTY_PAREN_RE = re.compile(r"[（(]\s*[)）]")
+_CJK_QUOTE_RE = re.compile(r"[《》〈〉「」『』]")
+_TRAILING_YEAR_RE = re.compile(r"\s+(?:19|20)\d{2}$")
 
+
+def _token_re(tokens):
+    return re.compile(r"\b(?:" + "|".join(re.escape(t) for t in tokens) + r")\b", re.I)
+
+
+_VIDEO_TECH_RE = _token_re(_VIDEO_TECH_TOKENS)
+_SEARCH_TECH_RE = _token_re(_SEARCH_TECH_TOKENS)
+
+
+@lru_cache(maxsize=16384)
 def normalize_video_title(value):
     """Normalize a title for fuzzy matching (design §4.3).
 
     1. . _ -> space; 2. strip tech tokens; 3. full-width punctuation;
     4. lowercase + strip articles for auxiliary comparison.
     """
-    value = re.sub(r"[._]+", " ", value or "")
-    # Tech markers copied from the scanner so search strings stay clean.
-    for token in ("2160p", "4k", "1080p", "720p", "480p", "hdr10", "hdr", "dv",
-                  "x264", "x265", "h264", "h265", "hevc", "bluray", "bdrip",
-                  "web-dl", "webdl", "webrip", "hdtv", "remux", "remastered"):
-        value = re.sub(r"\b" + re.escape(token) + r"\b", " ", value, flags=re.I)
+    value = _DOTS_RE.sub(" ", value or "")
+    value = _VIDEO_TECH_RE.sub(" ", value)
     value = PUNCT.sub("", value)
-    value = re.sub(r"\s+", " ", value).strip().lower()
+    value = _SPACES_RE.sub(" ", value).strip().lower()
     return value
 
 
+@lru_cache(maxsize=32768)
 def _similarity(a, b):
     na, nb = normalize_video_title(a), normalize_video_title(b)
     if not na or not nb:
@@ -43,11 +70,13 @@ def _similarity(a, b):
     base = SequenceMatcher(None, na, nb).ratio()
     # Auxiliary: compare with leading article removed (helps "The Matrix").
     aa, bb = ARTICLES.sub("", na), ARTICLES.sub("", nb)
-    if aa and bb:
+    # 没有冠词时两组字符串完全相同，原先会白算一次 O(n·m) 的 SequenceMatcher。
+    if aa and bb and (aa, bb) != (na, nb):
         base = max(base, SequenceMatcher(None, aa, bb).ratio())
     return base
 
 
+@lru_cache(maxsize=16384)
 def clean_search_title(value):
     """Strip release tags / technical tokens before sending a title to TMDB.
 
@@ -57,13 +86,13 @@ def clean_search_title(value):
     wrapped in brackets (e.g. ``【寄生虫】``), keep the inner text instead of
     reducing the query to an empty string.
     """
-    value = re.sub(r"[._]+", " ", value or "")
+    value = _DOTS_RE.sub(" ", value or "")
 
     def drop_years(text):
         # Drop parenthesized years like "(2004)" / "（2008）" before other cleanup;
         # otherwise strip() would remove only the closing paren and leave "(2004".
-        text = re.sub(r"[（(]\s*(19|20)\d{2}\s*[)）]", " ", text)
-        return re.sub(r"[（(]\s*[)）]", " ", text)  # empty parentheses
+        text = _YEAR_PAREN_RE.sub(" ", text)
+        return _EMPTY_PAREN_RE.sub(" ", text)  # empty parentheses
 
     without_tags = BRACKET_TAG_RE.sub(" ", value)
     if drop_years(without_tags).strip(" .-–—_"):
@@ -78,15 +107,11 @@ def clean_search_title(value):
     if BRACKET_CHARS_RE.search(value):
         head = re.split(r"[\[【［〔〖]", value, maxsplit=1)[0]
         value = head if head.strip() else BRACKET_CHARS_RE.sub(" ", value)
-    value = re.sub(r"[《》〈〉「」『』]", " ", value)
-    for token in ("aac", "flac", "mp3", "ac3", "eac3", "dts", "dtshd", "truehd", "atmos", "ddp",
-                  "2160p", "4k", "1080p", "720p", "480p", "hdr10", "hdr",
-                  "x264", "x265", "h264", "h265", "hevc", "bluray", "bdrip",
-                  "web-dl", "webdl", "webrip", "hdtv", "remux"):
-        value = re.sub(r"\b" + re.escape(token) + r"\b", " ", value, flags=re.I)
+    value = _CJK_QUOTE_RE.sub(" ", value)
+    value = _SEARCH_TECH_RE.sub(" ", value)
     # 残缺/未闭合的标签仍会留下括号字符，继续清掉，避免污染 query
     value = BRACKET_CHARS_RE.sub(" ", value)
-    value = re.sub(r"\s+", " ", value).strip(" -–—_()（）")
+    value = _SPACES_RE.sub(" ", value).strip(" -–—_()（）")
     return value
 
 
@@ -100,11 +125,13 @@ def search_query_variants(local, media=None):
     media = media or {}
     raw = [local.get("query"), local.get("clean_title"),
            media.get("title"), media.get("original_title")]
-    out = []
+    out, seen = [], set()
     for value in raw:
         q = clean_search_title(value or "")
-        q = re.sub(r"\s+(?:19|20)\d{2}$", "", q).strip()
-        if q and q.lower() not in [x.lower() for x in out]:
+        q = _TRAILING_YEAR_RE.sub("", q).strip()
+        key = q.lower()
+        if q and key not in seen:
+            seen.add(key)
             out.append(q)
     return out
 
@@ -455,12 +482,14 @@ def tv_compare(media_id, provider_name="tmdb", external_id=""):
     )
     local_seasoned = any((r.get("season_number") or 0) > 1 for r in local_rows)
 
+    # 原先在每集循环里重复排序季起点表（O(E·S log S)）；这里只排一次。
+    sorted_starts = sorted(season_start.items(), key=lambda kv: kv[1], reverse=True)
+
     def abs_to_local(sn, abs_no):
         """绝对集号折回本地 (季, 集)；本地是单季绝对编号时保持 (1, 绝对集号)。"""
         if not local_seasoned:
             return (1, abs_no)
-        for start_sn, start in sorted(season_start.items(),
-                                      key=lambda kv: kv[1], reverse=True):
+        for start_sn, start in sorted_starts:
             if abs_no >= start:
                 return (start_sn, abs_no - start + 1)
         return (1, abs_no)

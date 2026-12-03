@@ -797,6 +797,8 @@ function App() {
   // 需用户确认的命名提示（namingNotice）不随任务清除，仍常驻右下角。
   const handleTaskDone = (t, task) => {
     afterTask(task)
+    // 下载整理的扫描结束后才拉清单，不再靠固定延时碰运气
+    if (t.meta?.refreshIngest) setIngestRefresh((n) => n + 1)
     setTasks((ts) => ts.map((x) => (x.id === t.id ? { ...x, done: true } : x)))
     setToast(task?.message || (task?.status === 'done' ? '任务完成' : '任务已结束'))
     scheduleTaskClear(t.id)
@@ -883,10 +885,10 @@ function App() {
       const saved = await api.ingestSaveConfig({ dirs: [...dirs, picked.path], categories: cfg?.categories })
       setIngestDirs(saved?.dirs || [])
       const scan = await api.ingestScan()
-      if (scan.task_id) startTask(scan.task_id, null, '扫描下载目录')
-      setToast(`已添加下载目录「${picked.path}」，正在后台扫描…`)
-      // 扫描是后台任务，稍等片刻再拉取清单，让新目录里的条目直接出现。
-      window.setTimeout(() => { loadBase(); setIngestRefresh((n) => n + 1) }, 1500)
+      if (scan.task_id) startTask(scan.task_id, { refreshIngest: true }, '扫描下载目录')
+      setToast(`已添加下载目录「${picked.path}」，进度见右下角任务中心`)
+      // 目录树立刻刷新；清单等扫描任务完成后由 handleTaskDone 刷新。
+      loadBase()
     } catch (e) { setToast(e.message) }
   }
 
@@ -925,6 +927,10 @@ function App() {
       }
     }
     rowAnchorRef.current = id
+    // 点击整行即切换勾选，前面那列 checkbox 由 selectedIds 同步渲染。
+    // 音乐列表常驻勾选框；影视列表只在批量编辑模式显示，避免误选。
+    // e.detail > 1 是双击播放/展开带来的第二次点击，不再重复切换。
+    if ((isMusic || videoBatchMode) && e.detail < 2) toggle(id)
     onOpen?.()
   }
 
@@ -993,10 +999,15 @@ function App() {
     const target = mediaDeleteTarget
     try {
       const res = await api.mediaDeleteFiles(target.id, mediaDeleteWord)
-      setToast(res.message || `已删除「${target.title}」`)
       setMediaDeleteTarget(null); setMediaDeleteWord('')
       setDetail(null); setSelectedIds((ids) => ids.filter((id) => id !== target.id))
-      await afterTask()
+      if (res?.task_id && startTask) {
+        startTask(res.task_id, { refreshMedia: true }, `删除媒体 · ${target.title}`)
+        setToast('已提交删除任务，文件将移入废纸篓，进度见任务中心')
+      } else {
+        setToast(res.message || `已删除「${target.title}」`)
+        await afterTask()
+      }
     } catch (e) { setToast(e.message) }
   }
 
@@ -1109,6 +1120,38 @@ function App() {
   const directorRows = detailCredits.filter((c) => c.role_type === 'director')
   const writerRows = detailCredits.filter((c) => c.role_type === 'writer')
   const producerRows = detailCredits.filter((c) => c.role_type === 'producer')
+
+  // 任务中心抽成变量：媒体库视图贴在详情栏底部，下载整理全屏页则浮在右下角。
+  // 之前它只存在于详情栏里，下载整理页看不到扫描等后台任务。
+  const taskDock = tasks.length > 0 ? (
+    <div className={`task-dock${taskCenterOpen ? ' open' : ''}`}>
+      <button className="task-dock-head" onClick={() => setTaskCenterOpen((o) => !o)}>
+        <span className="task-dock-title">任务中心
+          {tasks.some((t) => !t.done) && (
+            <span className="task-badge">{tasks.filter((t) => !t.done).length}</span>
+          )}
+        </span>
+        <span className="muted small">{taskCenterOpen ? '收起 ▾' : '展开 ▴'}</span>
+      </button>
+      {taskCenterOpen && (
+        <div className="task-center-list">
+          {visibleTasks.map((t) => (
+            <div key={t.id} className="task-center-item">
+              <div className="task-center-item-head">
+                <span>{t.label}</span>
+                <button className="icon-btn" title="从列表移除"
+                  onClick={() => setTasks((ts) => ts.filter((x) => x.id !== t.id))}>×</button>
+              </div>
+              <TaskPanel taskId={t.id} compact onDone={(task) => handleTaskDone(t, task)} />
+            </div>
+          ))}
+          {tasks.length > 3 && (
+            <div className="task-center-more">还有 {tasks.length - 3} 个任务在后台运行，完整记录见「任务记录」</div>
+          )}
+        </div>
+      )}
+    </div>
+  ) : null
 
   return (
     <div className={`app${railCollapsed ? ' rail-collapsed' : ''}`}>
@@ -1747,39 +1790,16 @@ function App() {
             </>
           )}
           {/* 任务中心：跟在详情侧，最多 3 条；完整历史在「设置 → 任务记录」。 */}
-          {tasks.length > 0 && (
-            <div className={`task-dock${taskCenterOpen ? ' open' : ''}`}>
-              <button className="task-dock-head" onClick={() => setTaskCenterOpen((o) => !o)}>
-                <span className="task-dock-title">任务中心
-                  {tasks.some((t) => !t.done) && (
-                    <span className="task-badge">{tasks.filter((t) => !t.done).length}</span>
-                  )}
-                </span>
-                <span className="muted small">{taskCenterOpen ? '收起 ▾' : '展开 ▴'}</span>
-              </button>
-              {taskCenterOpen && (
-                <div className="task-center-list">
-                  {visibleTasks.map((t) => (
-                    <div key={t.id} className="task-center-item">
-                      <div className="task-center-item-head">
-                        <span>{t.label}</span>
-                        <button className="icon-btn" title="从列表移除"
-                          onClick={() => setTasks((ts) => ts.filter((x) => x.id !== t.id))}>×</button>
-                      </div>
-                      <TaskPanel taskId={t.id} compact onDone={(task) => handleTaskDone(t, task)} />
-                    </div>
-                  ))}
-                  {tasks.length > 3 && (
-                    <div className="task-center-more">还有 {tasks.length - 3} 个任务在后台运行，完整记录见「任务记录」</div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          {taskDock}
         </aside>
       </div>
         )}
       </div>
+
+      {/* 下载整理是全屏页，没有详情栏承载任务中心，这里补一个右下角浮层。 */}
+      {view === 'ingest' && taskDock && (
+        <div className="ingest-task-dock">{taskDock}</div>
+      )}
 
       {modal === 'batch' && <BatchModal ids={selectedIds} settings={settings} onClose={() => setModal('')} onStarted={startTask} />}
       {modal === 'scrape' && <ScrapeModal track={detail} ids={selectedIds} onClose={() => setModal('')} onStarted={startTask} onDone={afterTask} />}

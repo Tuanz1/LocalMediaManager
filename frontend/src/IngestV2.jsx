@@ -91,8 +91,13 @@ function initTvState(detail) {
     mapping,
     sources,
     picks: buildPicks(groups, sources, mapping),
-    unselected: 'ignore',
+    // 多来源节目默认删除未采用来源：选完源后直接执行，无需人工切换/确认。
+    unselected: anyMultiSource(groups) ? 'delete' : 'ignore',
   }
+}
+
+function anyMultiSource(groups) {
+  return (groups || []).some((g) => (g.sources || []).length > 1)
 }
 
 export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) {
@@ -410,11 +415,15 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     if (!ready.length) { flash('先点「搜 TMDB」并选中条目'); return }
     setCollectionBusy('batch')
     try {
-      const res = await api.ingestV2CollectionApply(
+      const res = await api.ingestV2CollectionApplyTask(
         collection.item_id, { items: ready.map(collectionPayload) })
-      const failed = (res.results || []).filter((r) => !r.ok)
-      flash(`${res.summary || '已执行'}${failed.length ? ` · ${failed.length} 部失败` : ''}`)
-      await refreshCollection()
+      if (res?.task_id && startTask) {
+        startTask(res.task_id, { refreshIngest: true }, `整理合集 · ${collection.name || ''}`)
+        flash('已开始后台整理合集，进度见任务中心')
+      } else {
+        flash(res?.message || '已开始整理')
+        await refreshCollection()
+      }
     } catch (e) {
       flash(e.message || '执行失败')
     } finally {
@@ -449,34 +458,52 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     }
   }
 
+  // 多来源节目：选源后未采用的来源自动删除，无需手输「删除」，后台任务执行、
+  // 收起工作台，进度交给右下角任务中心。
+  const isMultiSourceTv = detail?.kind === 'tv' && !!detail.multi_source
+  const autoDeleteApply = async () => {
+    const itemId = detail.item_id
+    const payload = buildPayload() || {}
+    // 强制按「删除未采用来源」执行，跳过确认框。
+    setBusy('apply')
+    try {
+      const res = await api.ingestV2ApplyTask(itemId, { ...payload, auto_delete: true })
+      // 收起详情工作台，回到清单列表，让任务中心浮层完整显示进度。
+      setSelectedId(null); setDetail(null); setPreview(null); setStep(0); setDeleteConfirm('')
+      if (res?.task_id && startTask) {
+        startTask(res.task_id, { refreshIngest: true }, `整理节目 · ${detail.name}`)
+        flash('已开始后台整理，未采用来源将移到废纸篓，进度见任务中心')
+      } else {
+        flash(res?.message || '已开始整理')
+        await load(false)
+      }
+    } catch (e) {
+      flash(e.message || '执行失败')
+    } finally {
+      setBusy('')
+    }
+  }
+
   const apply = async () => {
     if (!detail) return
+    if (isMultiSourceTv) return autoDeleteApply()
     if (preview?.summary?.deletes && deleteConfirm !== '删除') {
       flash('请先在删除确认框里输入「删除」')
       return
     }
     const itemId = detail.item_id
-    // 合集里的单片：迁完回合集清单，而不是跳去清单里的下一条
-    const inCollection = !!collection?.children?.some((c) => c.id === itemId)
     setBusy('apply')
     try {
-      const res = await api.ingestV2Apply(itemId, buildPayload())
+      // 所有整理都走后台任务：迁移与废纸篓删除都不会阻塞界面，进度由任务中心统一展示。
+      const res = await api.ingestV2ApplyTask(itemId, buildPayload())
       setSelectedId(null); setDetail(null); setPreview(null); setStep(0); setDeleteConfirm('')
-      const list = await load(false)
-      if (inCollection) {
-        const refreshed = await refreshCollection()
-        const remain = refreshed ? refreshed.count - refreshed.done : 0
-        flash(`${res.summary || '已执行'}${remain > 0 ? ` · 合集还剩 ${remain} 部` : ' · 合集已全部完成'}`)
-        return
+      if (res?.task_id && startTask) {
+        startTask(res.task_id, { refreshIngest: true }, `整理 · ${detail.name || detail.title || ''}`)
+        flash('已开始后台整理，未采用来源将移到废纸篓，进度见任务中心')
+      } else {
+        flash(res?.message || '已开始整理')
+        await load(false)
       }
-      // 迁移完不跳去媒体库：留在「下载整理」，直接把下一条待办打开，接着整理。
-      const next = filter === 'todo'
-        ? (list?.items || []).find(
-          (i) => i.id !== itemId && !['moved', 'skipped'].includes(i.status))
-        : null
-      const remain = (list?.items || []).filter((i) => !['moved', 'skipped'].includes(i.status)).length
-      flash(`${res.summary || '已执行'}${remain ? ` · 还剩 ${remain} 条` : ''}`)
-      if (next) await openItem(next)
     } catch (e) {
       flash(e.message || '执行失败')
     } finally {
@@ -508,9 +535,13 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     setBusy('scan')
     try {
       const res = await api.ingestScan()
-      if (res.task_id && startTask) startTask(res.task_id, null, '扫描下载目录')
-      flash('已开始扫描下载目录')
-      window.setTimeout(() => load(false), 1200)
+      if (res.task_id && startTask) {
+        // 进度与结果由右下角任务中心展示，完成后再刷新清单。
+        startTask(res.task_id, { refreshIngest: true }, '扫描下载目录')
+      } else {
+        flash(res?.message || '扫描完成')
+        await load(false)
+      }
     } catch (e) { flash(e.message) } finally { setBusy('') }
   }
 
@@ -691,7 +722,7 @@ function Foot({ left, right }) {
   return <div className="ig-foot"><div>{left}</div><div className="ig-foot-right">{right}</div></div>
 }
 
-function PreviewPanel({ preview, deleteConfirm, setDeleteConfirm }) {
+function PreviewPanel({ preview, deleteConfirm, setDeleteConfirm, autoDelete }) {
   if (!preview) return <div className="ig-empty">正在生成迁移预览…</div>
   const { ops, deletes, skipped, summary } = preview
   return (
@@ -731,7 +762,7 @@ function PreviewPanel({ preview, deleteConfirm, setDeleteConfirm }) {
 
       {!!deletes.length && (
         <div className="ig-preview-group danger">
-          <div className="ig-preview-title"><Icon name="trash" size={13} />将删除 · 不可恢复</div>
+          <div className="ig-preview-title"><Icon name="trash" size={13} />将移到废纸篓 · 可撤销</div>
           <div className="ig-op-list">
             {deletes.map((d, index) => (
               <div className="ig-op" key={index}>
@@ -747,10 +778,16 @@ function PreviewPanel({ preview, deleteConfirm, setDeleteConfirm }) {
       {!!summary.deletes && (
         <div className="ig-danger-bar">
           <Icon name="alert" size={14} />
-          <span>
-            将删除 {summary.deletes} 个文件（{fmtSize(summary.delete_bytes)}），不可恢复。输入「删除」确认：
-          </span>
-          <input value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} placeholder="删除" />
+          {autoDelete ? (
+            <span>将自动把 {summary.deletes} 个未采用来源移到废纸篓（{fmtSize(summary.delete_bytes)}），无需确认，进度见任务中心。</span>
+          ) : (
+            <>
+              <span>
+                将把 {summary.deletes} 个文件移到废纸篓（{fmtSize(summary.delete_bytes)}），可撤销。输入「删除」确认：
+              </span>
+              <input value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} placeholder="删除" />
+            </>
+          )}
         </div>
       )}
 
@@ -1087,7 +1124,9 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
     autoSplitRef.current = ''
     if (state.autoSplit) setState((prev) => ({ ...prev, autoSplit: null }))
   }, [item.id, state.tmdb_id])
-  const deleteBlocked = !!preview?.summary?.deletes && deleteConfirm !== '删除'
+  // 多来源节目：未采用来源自动删除，不需要手输「删除」确认。
+  const autoDelete = !!detail?.multi_source
+  const deleteBlocked = !!preview?.summary?.deletes && deleteConfirm !== '删除' && !autoDelete
   // 映射为 -1 的季组表示「忽略」：文件原样留在下载目录，不进迁移计划
   const ignoredGroups = groups.filter((g) => Number(state.mapping[g.key]) === -1)
   const activeGroups = groups.filter((g) => Number(state.mapping[g.key]) !== -1)
@@ -1646,7 +1685,8 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
         )}
 
         {step === previewStep && (
-          <PreviewPanel preview={preview} deleteConfirm={deleteConfirm} setDeleteConfirm={setDeleteConfirm} />
+          <PreviewPanel preview={preview} deleteConfirm={deleteConfirm} setDeleteConfirm={setDeleteConfirm}
+            autoDelete={autoDelete} />
         )}
       </div>
 
@@ -1657,7 +1697,9 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
               <button className="btn subtle" onClick={runPreview} disabled={busy === 'preview'}>重新预览</button>
               <button className="btn" onClick={apply} disabled={busy === 'apply' || deleteBlocked}
                 title={deleteBlocked ? '请先在下方输入「删除」确认' : ''}>
-                {busy === 'apply' ? '执行中…' : (deleteBlocked ? '需确认删除' : '执行迁移')}
+                {busy === 'apply' ? '执行中…'
+                  : deleteBlocked ? '需确认删除'
+                  : autoDelete ? '执行并删除未采用来源' : '执行迁移'}
               </button>
             </>
           : <button className="btn" onClick={goNext} disabled={busy === 'preview'}>

@@ -465,6 +465,138 @@ def scan_intake(report=None, cancelled=None):
     return {"added": added, "updated": updated, "total": total, "message": message}
 
 
+# ---------------------------------------------------------------- 扫描后自动入队刮削
+def _probe_music_match(row, settings):
+    """预判一个音乐单元能否刮到元数据（只搜索、不写库、不迁移）。
+
+    返回 (ok, reason)。与正式刮削用同一个数据源、同一个查询与打分函数，
+    保证「预判能刮到」和「实际刮到」结果一致。
+    """
+    from scrapers import get_scraper
+    from services import _match_score
+
+    provider_name = str(settings.get("scraper_provider") or "netease")
+    try:
+        scraper = get_scraper(provider_name)
+    except Exception:
+        return False, "刮削源不可用"
+    tags = _unit_audio_tags(Path(row["path"]))
+    file_artist, file_title = _music_name_parts(row.get("name") or row.get("path") or "")
+    title = (tags.get("title") or "") or file_title or row.get("clean_title") or ""
+    artist = (tags.get("artist") or "") or file_artist or ""
+    if not title:
+        return False, "无法从文件名解析曲名"
+    query = " ".join(part for part in (artist, title) if part)
+    try:
+        search = scraper.search(query, "song", limit=10)
+    except Exception as exc:  # noqa: BLE001 网络/接口异常视为刮不到，保留待整理
+        return False, f"搜索失败：{str(exc)[:60]}"
+    candidates = search.get("candidates") or []
+    if not candidates:
+        return False, "未找到匹配候选"
+    best = max(candidates,
+               key=lambda c: _match_score(title, artist, c.get("name") or "", c.get("artist") or ""))
+    score = _match_score(title, artist, best.get("name") or "", best.get("artist") or "")
+    # 与 batch_scrape 的默认 min_score 保持一致，确保「预判能刮到 = 实际能刮到」。
+    threshold = 0.6
+    if score < threshold:
+        return False, f"最佳匹配仅 {score:.0%}，低于阈值"
+    return True, ""
+
+
+def _probe_tv_match(row, settings):
+    """预判一个节目单元能否通过影视源找到候选（只搜索、不写库、不迁移）。"""
+    from video_providers import active_provider
+
+    provider = active_provider(settings)
+    if not provider or getattr(provider, "is_mock", False):
+        return False, "没有可用的TMDB刮削源"
+    candidates, confidence, _ = _identify_video(row, provider, settings)
+    if not candidates:
+        return False, "未找到TMDB候选"
+    return True, ""
+
+
+def auto_scrape_intake(report=None, cancelled=None):
+    """扫描后自动入队刮削：音乐/节目识别到元数据即迁移入库并从待整理移除，
+    未能刮削到的条目保留在待整理清单里，等人工处理。
+
+    与扫描同属一个后台任务，扫描完成后紧接着执行，界面上表现为「边扫描边刮削」。
+    """
+    settings = get_settings()
+    with connect() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM intake_items WHERE status IN ('pending','identified') "
+            "AND kind IN ('music','tv') ORDER BY id").fetchall()]
+    if not rows:
+        return {"done": 0, "scraped": 0, "kept": 0,
+                "message": "没有需要自动刮削的音乐/节目"}
+
+    total = len(rows)
+    scraped = kept = 0
+    notes = []
+    for index, row in enumerate(rows, 1):
+        if cancelled and cancelled():
+            break
+        label = row.get("clean_title") or row.get("title_guess") or row["name"]
+        if report:
+            report(done=index - 1, total=total,
+                   message=f"自动刮削 {index}/{total}：{label[:22]}")
+        try:
+            if row["kind"] == "music":
+                ok, reason = _probe_music_match(row, settings)
+            else:
+                ok, reason = _probe_tv_match(row, settings)
+            if not ok:
+                kept += 1
+                with connect() as conn:
+                    conn.execute(
+                        "UPDATE intake_items SET status='failed', error=?, updated_at=? WHERE id=?",
+                        (f"未能刮削到元数据，保留待整理：{reason}", _now(), row["id"]),
+                    )
+                notes.append(f"{row['name']}：{reason}")
+                continue
+            # 刮得到：走既有迁移流程（音乐迁移后自动入库刮削；节目先刮削再迁移）。
+            if row["kind"] == "tv":
+                scrape_result = batch_scrape_intake([row["id"]], report, cancelled)
+                if not scrape_result.get("scraped"):
+                    # 预判通过但实际刮削失败（网络/接口等）：保留待整理，不迁移。
+                    kept += 1
+                    reason = "; ".join((scrape_result.get("errors") or []))[:140] or "实际刮削未成功"
+                    with connect() as conn:
+                        conn.execute(
+                            "UPDATE intake_items SET status='failed', error=?, updated_at=? WHERE id=?",
+                            (f"未能刮削到元数据，保留待整理：{reason}", _now(), row["id"]),
+                        )
+                    notes.append(f"{row['name']}：{reason}")
+                    continue
+            result = apply_intake([row["id"]], report, cancelled)
+            if result.get("moved"):
+                scraped += 1
+            else:
+                kept += 1
+                notes.append(f"{row['name']}：{result.get('message') or '迁移未完成'}")
+        except BaseException as exc:  # noqa: BLE001 单条失败不打断整批
+            if isinstance(exc, (KeyboardInterrupt, GeneratorExit)):
+                raise
+            kept += 1
+            message = str(exc)[:140]
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE intake_items SET status='failed', error=?, updated_at=? WHERE id=?",
+                    (f"未能刮削到元数据，保留待整理：{message}", _now(), row["id"]),
+                )
+            notes.append(f"{row['name']}：{message}")
+
+    message = f"自动刮削完成：已整理 {scraped}，保留待整理 {kept}"
+    if notes:
+        message += "；" + "；".join(notes[:3])
+    if report:
+        report(done=total, total=total, message=message)
+    return {"done": total, "scraped": scraped, "kept": kept,
+            "message": message}
+
+
 # ---------------------------------------------------------------- 识别
 
 def _identify_video(unit, provider, settings):
@@ -1314,6 +1446,15 @@ def _register_intake_media(item, target, source_id, source_root, media_id=None, 
         found_episodes.append((videos[0], 1, 1, parse_video_name(videos[0].name)))
     if not found_episodes:
         raise RuntimeError("没能从文件名识别出任何集号，请先在待办清单里确认剧集名称")
+    # 整批都是 season 0 且集号从 1 连续 → 这是没有显式季号的正片整季，不是特别篇。
+    # 例：噬魂师 51 集只有「01/02…」集号，被默认判成 S0，刮削时又撞上 TMDB
+    # season 0（特别篇）恰好也是 51 集，于是整季被写进 Specials，节目详情里
+    # 看不到正片季、看起来像「文件没了」。少量 SP 夹杂在正片里时 season 非全 0，
+    # 不会被这里误伤。
+    if found_episodes and all(s == 0 for _, s, _, _ in found_episodes):
+        eps = sorted({e for _, _, e, _ in found_episodes if e > 0})
+        if len(eps) >= 2 and eps[0] == 1 and eps[-1] == len(eps):
+            found_episodes = [(v, 1, e, i) for v, s, e, i in found_episodes]
 
     media_key = "tv:" + normalize_title(title).lower() + "|" + year
     with connect() as conn:
@@ -1413,6 +1554,13 @@ def _register_intake_media(item, target, source_id, source_root, media_id=None, 
                      meta.get("tmdb_id") or "", meta.get("still_path") or "",
                      meta.get("scraped") or 0, media_id, season, episode),
                 )
+        # 回填每季集数：INSERT tv_episodes 不会自动维护 tv_seasons.episode_count，
+        # 少了这步新迁移进来的季在媒体库里会显示「0 集」（即使分集已经入库）。
+        conn.execute(
+            "UPDATE tv_seasons SET episode_count=(SELECT COUNT(*) FROM tv_episodes te "
+            "WHERE te.season_id=tv_seasons.id) WHERE title_id=?",
+            (media_id,),
+        )
         conn.execute(
             "UPDATE media_titles SET file_count=?,season_count=?,episode_count=? WHERE id=?",
             (len(seen_episodes), len(season_ids), len(seen_episodes), media_id),

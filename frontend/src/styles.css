@@ -618,6 +618,15 @@ code { background: rgba(120, 130, 160, .12); border-radius: 4px; padding: 1px 5p
   background: var(--th-bg); animation: notice-in var(--dur-hover) var(--ease);
 }
 .task-dock.open { background: var(--glass-strong); }
+/* 下载整理是全屏页，没有详情栏承载任务中心，这里浮在右下角 */
+.ingest-task-dock {
+  position: fixed; right: 18px; bottom: 18px; z-index: 35;
+  width: min(340px, calc(100vw - 36px));
+  max-height: min(360px, calc(100vh - 60px));
+  overflow-y: auto; border-radius: 11px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, .34);
+}
+.ingest-task-dock .task-dock { max-height: none; border-top: 0; }
 .task-dock-head {
   display: flex; justify-content: space-between; align-items: center;
   width: 100%; padding: 7px 12px; cursor: pointer; font-size: 12px;
@@ -641,7 +650,9 @@ code { background: rgba(120, 130, 160, .12); border-radius: 4px; padding: 1px 5p
 .task-panel.compact .task-line { min-width: 0; }
 .task-panel.compact .status { padding: 1px 6px; font-size: 11px; flex: 0 0 auto; }
 .task-panel.compact .task-message {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1; min-width: 0; line-height: 14px;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 .task-panel.compact .task-error-count { flex: 0 0 auto; font-size: 11px; }
 .task-panel.compact .progress { height: 4px; margin-top: 5px; }

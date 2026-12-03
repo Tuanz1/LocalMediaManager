@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 from config import FFPROBE_BIN, VIDEO_EXTENSIONS
@@ -276,6 +277,11 @@ TECH_WORDS |= {"2160p", "1080p", "720p", "480p", "4k", "web", "webdl", "bd", "bd
 # 允许从正文里删掉的词：只保留不会与真实标题冲突的写法
 # （end / fin / sub 这类词在剧名、分集名里很常见，只能用于判断括号块）
 WORD_STRIP = {w for w in TECH_WORDS if len(w) >= 3} - {"end", "fin", "complete", "sub", "subs"}
+# 长词优先，一次扫描替换全部技术词；原先每个文件跑约 50 次独立 re.sub。
+_WORD_STRIP_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    + "|".join(re.escape(w) for w in sorted(WORD_STRIP, key=len, reverse=True))
+    + r")(?![A-Za-z0-9])", re.I)
 
 
 def _is_technical_block(text):
@@ -308,9 +314,7 @@ def _strip_tech_words(text):
         " ", value)
     value = re.sub(r"(?i)[\s._-]*(?:director'?s|directors)[\s._-]*cut\b", " ", value)
     value = re.sub(r"(?i)\b\d{1,2}\s*-?\s*bit\b", " ", value)
-    for token in sorted(WORD_STRIP, key=len, reverse=True):
-        value = re.sub(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", " ", value, flags=re.I)
-    return value
+    return _WORD_STRIP_RE.sub(" ", value)
 
 
 # 中文发布目录里常见的「非标题」描述（4K / 杜比视界 / 内封简繁英字幕 / 全15集 等）
@@ -564,6 +568,7 @@ def parse_video_name(name):
     }
 
 
+@lru_cache(maxsize=1)
 def find_ffprobe():
     bundled = Path(FFPROBE_BIN)
     if bundled.exists():

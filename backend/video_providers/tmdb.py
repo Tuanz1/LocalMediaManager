@@ -3,6 +3,8 @@
 Endpoints and field mapping follow docs/M2-影视刮削与编辑-详细设计.md §3.2.
 Detail payloads are cached for 7 days by the factory layer.
 """
+from concurrent.futures import ThreadPoolExecutor
+
 from .base import VideoProvider, normalize_candidate, normalize_detail
 from .cache import cache_get, cache_set
 
@@ -80,6 +82,34 @@ class TMDBProvider(VideoProvider):
             out.append(cand)
         return out
 
+    def season_counts(self, external_id):
+        """只取 /tv/{id} 基础响应的季集摘要，不拉每季详情/图片/演职员。
+
+        ingest v2 判断单源季是否完整时只需要 episode_count，原实现为此调用
+        完整 detail（冷缓存会触发 N 次季请求 + 图片请求），这里降到 1 次。
+        """
+        cache_key = f"tmdb:seasons:{external_id}:{self.language}"
+        cached = cache_get(cache_key)
+        if cached:
+            return cached
+        try:
+            raw = self._get_json(API + f"/tv/{external_id}", params=self._params()) or {}
+        except Exception:
+            return {"title": "", "seasons": []}
+        seasons = []
+        for season in raw.get("seasons") or []:
+            number = season.get("season_number")
+            if number is None:
+                continue
+            seasons.append({
+                "season_number": int(number),
+                "episode_count": int(season.get("episode_count") or 0),
+                "name": str(season.get("name") or ""),
+            })
+        result = {"title": str(raw.get("name") or ""), "seasons": seasons}
+        cache_set(cache_key, result)
+        return result
+
     def detail(self, external_id, media_type="movie"):
         cache_key = f"tmdb:{media_type}:{external_id}:{self.language}"
         cached = cache_get(cache_key)
@@ -95,12 +125,16 @@ class TMDBProvider(VideoProvider):
         detail = self._to_detail(raw, media_type)
 
         # TV: fetch each season so episode-level fields can be written.
+        # 季请求彼此独立，串行 30 季会把冷缓存详情拖到几十秒；限流器的锁本身
+        # 保证并发不会突破 TMDB 的 QPS 上限。
         if media_type == "tv":
-            seasons = []
+            season_specs = []
             for season in detail.get("seasons") or []:
                 number = season.get("season_number")
-                if number is None:
-                    continue
+                if number is not None:
+                    season_specs.append(number)
+
+            def fetch_season(number):
                 try:
                     sraw = self._get_json(
                         API + f"/tv/{external_id}/season/{number}",
@@ -108,8 +142,13 @@ class TMDBProvider(VideoProvider):
                     )
                 except Exception:
                     sraw = {}
-                seasons.append(sraw or {"season_number": number})
-            detail["seasons"] = seasons
+                return sraw or {"season_number": number}
+
+            if season_specs:
+                with ThreadPoolExecutor(max_workers=min(6, len(season_specs))) as pool:
+                    detail["seasons"] = list(pool.map(fetch_season, season_specs))
+            else:
+                detail["seasons"] = []
         # Collection detail for franchise backfill.
         collection = (raw or {}).get("belongs_to_collection") or {}
         if collection.get("id"):

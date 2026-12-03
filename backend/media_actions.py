@@ -7,12 +7,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from send2trash import send2trash
-
 import video_artwork
 import video_duplicates
 import video_scrape
-from db import connect, get_settings, log_operation, now, row_to_dict
+from db import connect, get_settings, now, row_to_dict
+from file_ops import trash_paths
 from video_scanner import _technical, parse_video_name, probe_video, remote_fs_type
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".avi", ".ts", ".m2ts", ".wmv", ".flv", ".webm", ".m4v"}
@@ -186,7 +185,7 @@ def fill_artwork(media_id: int, kind: str, report=None, cancelled=None):
     }}
 
 
-def delete_title_media(media_id: int, confirm: str = ""):
+def delete_title_media(media_id: int, confirm: str = "", report=None, cancelled=None):
     """把条目对应的目录移入废纸篓，并清理数据库索引。"""
     if confirm != "删除":
         raise ValueError("请输入「删除」确认")
@@ -197,17 +196,21 @@ def delete_title_media(media_id: int, confirm: str = ""):
     with connect() as conn:
         source_roots = [Path(r["path"]).resolve() for r in conn.execute("SELECT path FROM sources")]
     safe_dir = any(target != src and src in target.parents for src in source_roots)
-    trashed = []
     if safe_dir:
-        send2trash(str(target))
-        trashed.append(str(target))
+        targets = [target]
     else:
         # 平铺在资源目录根下时不能删整块资源目录，只删索引引用的文件与同名词条。
         with connect() as conn:
-            paths = video_duplicates._files_to_trash(conn, media_id, media_type)
-        for path in paths:
-            send2trash(str(path))
-            trashed.append(str(path))
+            targets = video_duplicates._files_to_trash(conn, media_id, media_type)
+    trashed = trash_paths(
+        targets, report=report, cancelled=cancelled, workers=1,
+        label="移到废纸篓",
+        before={"title": title.get("title", ""), "title_id": media_id, "media_type": media_type},
+    )
+    errors = [f"{p}：{reason}" for p, reason in trashed["errors"]]
+    if errors:
+        # 有文件没进废纸篓时保留索引，避免数据库先删干净后文件还留在磁盘上变成孤儿。
+        raise OSError("移入废纸篓失败：" + "；".join(errors[:5]))
     with connect() as conn:
         if media_type == "movie":
             conn.execute("DELETE FROM movie_files WHERE title_id=?", (media_id,))
@@ -224,9 +227,6 @@ def delete_title_media(media_id: int, confirm: str = ""):
                 f"DELETE FROM {table} WHERE owner_type='title' AND owner_id=?", (media_id,)
             )
         conn.execute("DELETE FROM media_titles WHERE id=?", (media_id,))
-    log_operation("delete", str(target), {
-        "title": title.get("title", ""), "title_id": media_id,
-        "trashed": trashed[:50], "count": len(trashed),
-    }, {}, None, None)
-    return {"ok": True, "trashed": len(trashed), "path": str(target),
-            "message": f"已把「{title['title']}」移入废纸篓并移除索引（{len(trashed)} 项）"}
+    return {"ok": True, "trashed": trashed["deleted"], "path": str(target),
+            "errors": [],
+            "message": f"已把「{title['title']}」移入废纸篓并移除索引（{trashed['deleted']} 项）"}

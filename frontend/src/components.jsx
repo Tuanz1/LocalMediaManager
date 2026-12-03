@@ -3117,7 +3117,7 @@ export function IngestModal({ onClose, startTask, onScrape, scrollStateRef, refr
             {showConfig ? '收起设置' : '目录设置'}
           </button>
           <button className="btn subtle small-btn" disabled={!!busy || !(data?.config?.dirs || []).length}
-            onClick={() => runTask(api.ingestScan, '扫描')}>扫描下载目录</button>
+            onClick={() => runTask(api.ingestScan, '扫描下载目录')}>扫描下载目录</button>
           <button className="btn subtle small-btn" disabled={!!busy || !needsIdentify}
             title="按每条的识别名称搜索 TMDB 候选，确认后自动归集、刮削并按需命名"
             onClick={() => runTask(() => api.ingestBatchScrape([]), '批量识别')}>批量识别</button>

@@ -41,6 +41,7 @@ class VideoProvider:
     def __init__(self, settings=None):
         self.settings = settings or {}
         self._limiter = RateLimiter(20)
+        self._clients: dict[tuple, object] = {}
 
     def _client(self, headers=None):
         # Optional per-app proxy: httpx does not read macOS system proxy
@@ -56,24 +57,33 @@ class VideoProvider:
         return httpx.Client(timeout=15, follow_redirects=True,
                             headers={"User-Agent": UA, **(headers or {})}, **kwargs)
 
+    def _shared_client(self, headers=None):
+        """复用连接池：一次详情要发几十个请求，重建 TLS 连接非常昂贵。"""
+        key = tuple(sorted((headers or {}).items()))
+        client = self._clients.get(key)
+        if client is None or client.is_closed:
+            client = self._client(headers)
+            self._clients[key] = client
+        return client
+
     def _get_json(self, url, params=None, headers=None, retries=3):
         """GET with rate limiting and exponential backoff on 429/5xx."""
         last_error = None
-        with self._client(headers) as client:
-            for attempt in range(retries):
-                self._limiter.wait()
-                try:
-                    resp = client.get(url, params=params)
-                    if resp.status_code == 429 or resp.status_code >= 500:
-                        last_error = f"HTTP {resp.status_code}"
-                        time.sleep(2 ** attempt)
-                        continue
-                    resp.raise_for_status()
-                    return resp.json()
-                except Exception as exc:
-                    last_error = str(exc)
-                    if attempt < retries - 1:
-                        time.sleep(2 ** attempt)
+        client = self._shared_client(headers)
+        for attempt in range(retries):
+            self._limiter.wait()
+            try:
+                resp = client.get(url, params=params)
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    last_error = f"HTTP {resp.status_code}"
+                    time.sleep(2 ** attempt)
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as exc:
+                last_error = str(exc)
+                if attempt < retries - 1:
+                    time.sleep(2 ** attempt)
         raise RuntimeError(f"{self.name} 请求失败：{last_error}")
 
     def fetch_bytes(self, url, headers=None):
@@ -82,10 +92,9 @@ class VideoProvider:
         if url.startswith("//"):
             url = "https:" + url
         try:
-            with self._client(headers) as client:
-                resp = client.get(url)
-                resp.raise_for_status()
-                return resp.content
+            resp = self._shared_client(headers).get(url)
+            resp.raise_for_status()
+            return resp.content
         except Exception:
             return None
 

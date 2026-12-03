@@ -21,6 +21,7 @@ from pathlib import Path
 
 from config import VIDEO_EXTENSIONS
 from db import connect, row_to_dict
+from file_ops import trash_paths
 from path_guard import within
 from video_scanner import is_disc_extras_dir
 
@@ -1233,10 +1234,15 @@ def apply_media(media_id, selected=None):
         if not src.is_file():
             continue
         try:
-            src.unlink()
-            deduplicated.append(src_str)
-            file_moves[src_str] = dst_str
-            renamed.append({"kind": "dedup", "from": src_str, "to": dst_str})
+            trashed = trash_paths(
+                [src], workers=1, label="移到废纸篓",
+                before={"kind": "dedup", "from": src_str, "to": dst_str})
+            if trashed["deleted"]:
+                deduplicated.append(src_str)
+                file_moves[src_str] = dst_str
+                renamed.append({"kind": "dedup", "from": src_str, "to": dst_str})
+            else:
+                errors.append(f"删除冗余副本 {src.name}：" + ("；".join(r for _, r in trashed["errors"]) or "未移入废纸篓"))
         except OSError as exc:
             errors.append(f"删除冗余副本 {src.name}：{exc}")
         except BaseException as exc:
@@ -1253,7 +1259,7 @@ def apply_media(media_id, selected=None):
                 peer = dst.parent / (dst.stem + tail_path.name[len(src.stem):])
                 if peer.is_file() and peer.resolve() != tail_path.resolve():
                     try:
-                        tail_path.unlink()
+                        trash_paths([tail_path], workers=1, label="移到废纸篓")
                     except OSError:
                         pass
     for src_str in duplicate_targets:
@@ -1370,9 +1376,13 @@ def apply_media(media_id, selected=None):
         if not cur.is_file():
             continue
         try:
-            cur.unlink()
-            removed_files.append(str(cur))
-            renamed.append({"kind": "junk", "from": str(cur), "to": ""})
+            trashed = trash_paths([cur], workers=1, label="移到废纸篓",
+                                  before={"kind": "junk", "path": str(cur)})
+            if trashed["deleted"]:
+                removed_files.append(str(cur))
+                renamed.append({"kind": "junk", "from": str(cur), "to": ""})
+            else:
+                errors.append(f"删除 {cur.name}：" + ("；".join(r for _, r in trashed["errors"]) or "未移入废纸篓"))
         except OSError as exc:
             errors.append(f"删除 {cur.name}：{exc}")
         except BaseException as exc:

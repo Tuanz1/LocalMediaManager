@@ -466,6 +466,13 @@ def init_db():
                 }.get(str(row["format"] or "").lower(), "")
                 if fixed:
                     conn.execute(f"UPDATE {table} SET format=? WHERE id=?", (fixed, row["id"]))
+        # 迁移：早期 ingest 迁移节目时只写 tv_episodes、没回填 tv_seasons.episode_count，
+        # 导致这些季在媒体库里显示「0 集」。按分集实际行数统一回填。
+        conn.execute(
+            "UPDATE tv_seasons SET episode_count=(SELECT COUNT(*) FROM tv_episodes te "
+            "WHERE te.season_id=tv_seasons.id) WHERE episode_count != "
+            "(SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=tv_seasons.id)"
+        )
         # 迁移：仍在使用旧默认模板的用户升级到 Emby 推荐结构
         conn.execute(
             "UPDATE settings SET value=? WHERE key='organize_template' AND value=?",

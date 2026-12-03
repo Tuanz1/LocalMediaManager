@@ -543,14 +543,28 @@ def tv_shows(source_id: int | None = None, q: str = "", year: str = "", scraped:
     return _media_list("tv", source_id, q, year, scraped, page, size, sort, order)
 
 
+def _season_rows_with_counts(conn, show_id):
+    """季列表：集数必须以 tv_episodes 实际行数为准。
+
+    不能写 `SELECT ts.*, (...) AS episode_count`——ts.* 已含 episode_count，
+    两个同名列转 dict 时前一个会把真实 COUNT 覆盖，导致刚迁移进来的季显示 0 集。
+    """
+    rows = conn.execute(
+        "SELECT ts.*, (SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=ts.id) AS _ep_count "
+        "FROM tv_seasons ts WHERE ts.title_id=? ORDER BY ts.season_number", (show_id,)
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = row_to_dict(r)
+        d["episode_count"] = int(d.pop("_ep_count", 0) or 0)
+        out.append(d)
+    return out
+
+
 @app.get("/api/tv/shows/{show_id}/seasons")
 def tv_seasons(show_id: int):
     with connect() as conn:
-        rows = conn.execute(
-            "SELECT ts.*, (SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=ts.id) AS episode_count "
-            "FROM tv_seasons ts WHERE ts.title_id=? ORDER BY ts.season_number", (show_id,)
-        ).fetchall()
-    return [row_to_dict(r) for r in rows]
+        return _season_rows_with_counts(conn, show_id)
 
 
 @app.get("/api/tv/seasons/{season_id}/episodes")
@@ -566,10 +580,7 @@ def tv_episodes(season_id: int):
 def tv_tree(show_id: int):
     import json
     with connect() as conn:
-        seasons = [row_to_dict(r) for r in conn.execute(
-            "SELECT ts.*, (SELECT COUNT(*) FROM tv_episodes te WHERE te.season_id=ts.id) AS episode_count "
-            "FROM tv_seasons ts WHERE ts.title_id=? ORDER BY ts.season_number", (show_id,)
-        ).fetchall()]
+        seasons = _season_rows_with_counts(conn, show_id)
         for season in seasons:
             season["episodes"] = [row_to_dict(r) for r in conn.execute(
                 "SELECT id, title_id, season_id, season_number, episode_number, title, rel_path, "
@@ -1464,14 +1475,16 @@ def media_artwork_fill(media_id: int, body: MediaArtworkIn):
 
 @app.post("/api/media/{media_id}/delete-files")
 def media_delete_files(media_id: int, body: MediaDeleteIn):
-    """删除单个影视条目：目录移入废纸篓并清理索引，需显式输入「删除」。"""
+    """删除单个影视条目：后台移入废纸篓并清理索引，需显式输入「删除」。"""
     import media_actions
-    try:
-        return media_actions.delete_title_media(media_id, body.confirm)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    except OSError as exc:
-        raise HTTPException(500, f"删除失败：{exc}")
+    if body.confirm != "删除":
+        raise HTTPException(400, "请输入「删除」确认")
+    task_id = manager.run(
+        "delete",
+        lambda report, cancelled: media_actions.delete_title_media(
+            media_id, body.confirm, report, cancelled),
+    )
+    return {"task_id": task_id}
 
 
 @app.get("/api/video/technical/coverage")
@@ -2174,7 +2187,14 @@ def ingest_scan():
 
     def worker(report, cancelled):
         result = ingest.scan_intake(report, cancelled)
-        return {"errors": [], "message": result["message"]}
+        # 扫描后立即把音乐/节目自动入队刮削：刮到的迁移入库并从待整理移除，
+        # 刮不到的保留在清单里等人工处理。与扫描同属一个任务，进度连续展示。
+        auto = ingest.auto_scrape_intake(report, cancelled)
+        message = result["message"] + "；" + auto["message"]
+        if report:
+            report(done=result.get("total") or 0, total=result.get("total") or 0,
+                   message=message)
+        return {"errors": [], "message": message}
 
     return {"task_id": manager.run("ingest_scan", worker)}
 
@@ -2321,17 +2341,49 @@ def ingest_v2_preview(item_id: int, body: dict):
         raise HTTPException(400, str(exc))
 
 
-@app.post("/api/ingest/v2/{item_id}/apply")
-def ingest_v2_apply(item_id: int, body: dict):
+def _start_ingest_apply_task(item_id: int, body: dict, auto_delete: bool = False) -> dict:
+    """保存计划并后台执行；复用前端已看过的预览，避免二次全量扫描。"""
     import ingest_v2
+
+    payload = dict(body or {})
+    plan_payload = payload.get("plan") or payload  # 兼容直接传计划体
+    if auto_delete:
+        plan_payload["unselected"] = "delete"
     try:
-        if body:
-            ingest_v2.save_plan(item_id, body)
-        return ingest_v2.apply_plan(item_id)
+        ingest_v2.save_plan(item_id, plan_payload)
+        preview = ingest_v2.preview(item_id, plan_payload)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:
-        raise HTTPException(500, f"执行失败：{exc}")
+        raise HTTPException(500, f"生成执行计划失败：{exc}")
+
+    summary = preview.get("summary") or {}
+    moves = int(summary.get("moves") or 0)
+    deletes = int(summary.get("deletes") or 0)
+    total = max(1, moves + deletes + 1)
+
+    def worker(report, cancelled):
+        result = ingest_v2.apply_plan(
+            item_id, report=report, cancelled=cancelled, precomputed=preview)
+        return {"done": total, "message": result.get("summary") or "整理完成",
+                "errors": result.get("errors") or [], "results": result}
+
+    return {"task_id": manager.run("ingest_apply", worker, total=total)}
+
+
+@app.post("/api/ingest/v2/{item_id}/apply")
+def ingest_v2_apply(item_id: int, body: dict):
+    """整理入口统一任务化：文件迁移与废纸篓删除都在后台线程执行。"""
+    return _start_ingest_apply_task(item_id, body)
+
+
+@app.post("/api/ingest/v2/{item_id}/apply-task")
+def ingest_v2_apply_task(item_id: int, body: dict):
+    """任务化执行单条整理计划。
+
+    body.auto_delete=True 时强制把未采用来源设为「执行后移入废纸篓」，无需人工确认。
+    """
+    return _start_ingest_apply_task(item_id, body, auto_delete=bool((body or {}).get("auto_delete")))
 
 
 @app.post("/api/ingest/v2/collection/{parent_id}/apply")
@@ -2358,6 +2410,48 @@ def ingest_v2_collection_apply(parent_id: int, body: dict):
             results.append({"id": child_id, "ok": False, "error": str(exc)[:200]})
     return {"results": results, "moved": ok_count, "total": len(rows),
             "summary": f"已迁移 {ok_count}/{len(rows)} 部"}
+
+
+@app.post("/api/ingest/v2/collection/{parent_id}/apply-task")
+def ingest_v2_collection_apply_task(parent_id: int, body: dict):
+    """系列合集批量迁移任务化，避免串行删除阻塞 HTTP 请求。"""
+    import ingest_v2
+
+    rows = body.get("items") or []
+    prepared = []
+    for row in rows:
+        child_id = int(row.get("id") or 0)
+        if not child_id:
+            continue
+        try:
+            ingest_v2.save_plan(child_id, row)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        prepared.append((child_id, row))
+    if not prepared:
+        raise HTTPException(400, "没有选中要迁移的影片")
+
+    def worker(report, cancelled):
+        results, ok_count = [], 0
+        for index, (child_id, row) in enumerate(prepared, 1):
+            if cancelled and cancelled():
+                break
+            try:
+                res = ingest_v2.apply_plan(child_id, cancelled=cancelled)
+                results.append({
+                    "id": child_id, "ok": res["ok"], "summary": res["summary"],
+                    "target_root": res["target_root"], "errors": res["errors"],
+                })
+                ok_count += 1 if res["ok"] else 0
+            except Exception as exc:  # noqa: BLE001 单片失败不中断其余影片
+                results.append({"id": child_id, "ok": False, "error": str(exc)[:200]})
+            if report:
+                report(done=index, total=len(prepared),
+                       message=f"合集迁移 {index}/{len(prepared)}：成功 {ok_count}")
+        return {"done": len(prepared), "results": results,
+                "message": f"已迁移 {ok_count}/{len(prepared)} 部"}
+
+    return {"task_id": manager.run("ingest_collection_apply", worker, total=len(prepared))}
 
 
 if FRONTEND_DIST.is_dir():

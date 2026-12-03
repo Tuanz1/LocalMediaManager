@@ -15,8 +15,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from db import connect, log_operation, row_to_dict
-from send2trash import send2trash
+from db import connect, row_to_dict
+from file_ops import trash_paths
 from video_naming import _same_file_content
 from video_scrape import clean_search_title
 
@@ -436,14 +436,12 @@ def delete_titles(title_ids, task_id=None, report=None, cancelled=None):
                 continue
             title = row_to_dict(row)
             paths = _files_to_trash(conn, title_id, title["media_type"])
-        for path in paths:
-            try:
-                send2trash(str(path))
-                log_operation("delete", str(path), {
-                    "path": str(path), "title": title.get("title", ""), "title_id": title_id,
-                }, {}, None, task_id)
-            except Exception as exc:
-                errors.append(f"{path.name}: {exc}")
+        trashed = trash_paths(
+            paths, report=None, cancelled=cancelled, workers=4, task_id=task_id,
+            label="移到废纸篓",
+            before={"title": title.get("title", ""), "title_id": title_id},
+        )
+        errors.extend(f"{Path(p).name}: {reason}" for p, reason in trashed["errors"])
         with connect() as conn:
             if title["media_type"] == "movie":
                 conn.execute("DELETE FROM movie_files WHERE title_id=?", (title_id,))
