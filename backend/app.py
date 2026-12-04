@@ -29,7 +29,7 @@ from scrapers import get_scraper, list_providers
 from tasks import manager
 
 init_db()
-app = FastAPI(title="Emby Media Manager", version="0.3.0")
+app = FastAPI(title="Emby Media Manager", version="0.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
