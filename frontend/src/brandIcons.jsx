@@ -1,12 +1,14 @@
 import React, { useState } from 'react'
 
 // 品牌图标：评分来源与音乐刮削源。
-// 统一走 CDN，加载失败时由调用方给文字回退（不显示破图）。
+// 全部内置到 public/icons，不依赖外部 CDN；加载异常时由调用方给文字回退（不显示破图）。
+const ICON_BASE = `${import.meta.env.BASE_URL}icons/`
+
 export const BRAND_ICONS = {
-  netease: 'https://cdn.simpleicons.org/neteasecloudmusic/D43C33',
-  imdb: 'https://cdn.jsdelivr.net/gh/selfhst/icons/webp/imdb.webp',
-  rt: 'https://cdn.jsdelivr.net/gh/selfhst/icons/webp/rotten-tomatoes.webp',
-  tmdb: 'https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/webp/tmdb.webp',
+  netease: `${ICON_BASE}netease.svg`,
+  imdb: `${ICON_BASE}imdb.webp`,
+  rt: `${ICON_BASE}rotten-tomatoes.webp`,
+  tmdb: `${ICON_BASE}tmdb.webp`,
 }
 
 export function BrandIcon({ name, alt = '', className = '', fallback = null }) {

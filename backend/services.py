@@ -47,7 +47,8 @@ def set_scraped(track_ids, value=1):
 
 
 def get_tracks(where="", params=(), limit=200, offset=0, order="album, disc, track, title"):
-    sql = f"SELECT * FROM tracks {where} ORDER BY {order} LIMIT ? OFFSET ?"
+    sql = (f"SELECT *, CASE WHEN lyrics IS NULL OR TRIM(lyrics)='' THEN 0 ELSE 1 END AS has_lyrics, "
+           f"LENGTH(COALESCE(lyrics,'')) AS lyric_len FROM tracks {where} ORDER BY {order} LIMIT ? OFFSET ?")
     with connect() as conn:
         return [row_to_dict(r) for r in conn.execute(sql, (*params, limit, offset)).fetchall()]
 

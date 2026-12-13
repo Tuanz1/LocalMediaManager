@@ -192,22 +192,28 @@ def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrit
         # Map season/episode numbers to the real on-disk filenames so episode
         # NFOs sit next to their videos and use the same base name.
         with connect() as conn:
+            local_rows = [
+                {
+                    "season_number": r["season_number"], "episode_number": r["episode_number"],
+                    "path": r["path"], "title": r["title"], "air_date": r["air_date"],
+                    "runtime": r["runtime"], "duration": r["duration"],
+                }
+                for r in conn.execute(
+                    "SELECT season_number,episode_number,path,title,air_date,runtime,duration "
+                    "FROM tv_episodes WHERE title_id=?", (media_id,)
+                )
+            ]
             ep_paths = {
                 (r["season_number"], r["episode_number"]): r["path"]
-                for r in conn.execute(
-                    "SELECT season_number,episode_number,path FROM tv_episodes WHERE title_id=?",
-                    (media_id,),
-                )
-                if r["path"]
+                for r in local_rows if r["path"]
             }
             row = conn.execute(
                 "SELECT episode_order FROM media_titles WHERE id=?", (media_id,)
             ).fetchone()
-        absolute = bool(row and (row["episode_order"] or "") == "absolute")
-        offsets = {}
-        if absolute:
-            from video_write import _absolute_offsets
-            offsets = _absolute_offsets(detail)
+            episode_order = (row["episode_order"] or "") if row else ""
+            from episode_mapping import build_mapping
+            key_map = build_mapping(detail, local_rows, episode_order, media_id, conn)
+        absolute = episode_order == "absolute"
 
         # 网盘挂载上逐个写上千个 NFO 会产生上千次远端小文件写入，
         # 超过上限时只写剧集/季级 NFO。
@@ -237,12 +243,9 @@ def generate_nfo(media_id, media_type, meta, detail=None, manual=False, overwrit
                 continue
             for ep in season.get("episodes") or []:
                 en = ep.get("episode_number")
-                key_num, key_ep = num, en
-                if absolute:
-                    if int(num) not in offsets:
-                        continue
-                    key_num, key_ep = 1, offsets[int(num)] + int(en)
-                video_path = ep_paths.get((key_num, key_ep))
+                if not en:
+                    continue
+                video_path = ep_paths.get(key_map.get((int(num), int(en))))
                 if not video_path:
                     continue
                 write(Path(video_path).with_suffix(".nfo"), build_episode_nfo(ep))

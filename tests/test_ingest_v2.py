@@ -190,7 +190,7 @@ def test_sidecar_plan_picks_subtitles_from_subdir(tmp_path):
     plans = v2._sidecar_plan(video, Path("/tmp/致不灭的你 - S02E08.mkv"), 8)
     assert {src.name for src, _ in plans} == {video.stem + ".sc.ass", video.stem + ".tc.ass"}
     assert {dst.name for _, dst in plans} == {
-        "致不灭的你 - S02E08.sc.ass", "致不灭的你 - S02E08.tc.ass"}
+        "致不灭的你 - S02E08.zh-Hans.ass", "致不灭的你 - S02E08.zh-Hant.ass"}
 
 
 def test_sidecar_plan_falls_back_to_episode_number(tmp_path):
@@ -230,6 +230,39 @@ def test_sidecar_plan_takes_generic_subtitle_for_single_movie(tmp_path):
     assert [dst.name for _, dst in plans] == ["未来福音 extra chorus (2010).ass"]
 
 
+def _isolated_media_root(tmp_path, monkeypatch, root):
+    """把 media_roots 的查询指向临时库，并登记一个媒体根目录。"""
+    import contextlib
+    import sqlite3
+
+    import db as dbmod
+    import media_roots
+
+    path = tmp_path / "v2-test.db"
+
+    @contextlib.contextmanager
+    def fake_connect():
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    with fake_connect() as conn:
+        conn.executescript(dbmod.SCHEMA)
+        conn.execute(
+            "INSERT INTO media_roots(path,name,created_at,download_dir,auto_categories) "
+            "VALUES(?,?,?,?,1)",
+            (str(Path(root).resolve()), Path(root).name, "2024-01-01T00:00:00",
+             str(Path(root).resolve() / "待整理")),
+        )
+    monkeypatch.setattr(media_roots, "connect", fake_connect)
+    monkeypatch.setattr(v2, "get_settings", lambda: {})
+    return fake_connect
+
+
 def test_build_ops_multipart_moves_every_part(tmp_path, monkeypatch):
     """01/02 两段合起来是一部片：两段都要迁，命名 part1/part2。"""
     root = tmp_path / "空之境界 1-10 影版"
@@ -238,8 +271,7 @@ def test_build_ops_multipart_moves_every_part(tmp_path, monkeypatch):
     (folder / "01.mp4").write_bytes(b"a")
     (folder / "02.mp4").write_bytes(b"b")
     (folder / "字幕.ass").write_text("x")  # 多视频目录不猜通用字幕
-    monkeypatch.setattr(v2, "get_config",
-                        lambda: {"categories": {"movie": "电影", "tv": "节目"}})
+    _isolated_media_root(tmp_path, monkeypatch, tmp_path)
 
     item = {"download_dir": str(tmp_path), "path": str(root)}
     plan = {
@@ -252,8 +284,55 @@ def test_build_ops_multipart_moves_every_part(tmp_path, monkeypatch):
     result = v2.build_ops(item, plan)
     assert [Path(op["dst"]).name for op in result["ops"]] == [
         "杀人考察 后 (2009) - part1.mp4", "杀人考察 后 (2009) - part2.mp4"]
+    # 目标落在同一块硬盘的媒体类目目录，而不是下载目录里
+    assert {Path(op["dst"]).parent for op in result["ops"]} == {
+        tmp_path.resolve() / "电影" / "杀人考察 后 (2009)"}
+    assert Path(result["target_root"]).parent == tmp_path.resolve() / "电影"
+    assert result["source_id"] > 0
     # 分段电影不搬 NFO/图片，只带字幕
     assert all("字幕.ass" not in (s["src"] for s in op.get("sidecars", [])) for op in result["ops"])
+
+
+def test_build_ops_tv_targets_library_category(tmp_path, monkeypatch):
+    """节目预览的「源 → 目标」必须显示媒体库类目目录。"""
+    root = tmp_path / "待整理" / "某剧"
+    season = root / "Season 01"
+    season.mkdir(parents=True)
+    video = season / "某剧 - S01E01.mkv"
+    video.write_bytes(b"x")
+    _isolated_media_root(tmp_path, monkeypatch, tmp_path)
+
+    item = {"download_dir": str(tmp_path / "待整理"), "path": str(root), "media_kind": "tv"}
+    plan = {
+        "kind": "tv", "title": "某剧", "year": "2024", "unselected": "ignore",
+        "seasons": [{"target": 1, "episodes": [{"path": str(video), "episode": 1}]}],
+    }
+    result = v2.build_ops(item, plan)
+
+    dst = Path(result["ops"][0]["dst"])
+    assert dst == tmp_path.resolve() / "电视剧" / "某剧 (2024)" / "Season 01" / "某剧 - S01E01.mkv"
+    assert Path(result["target_root"]) == tmp_path.resolve() / "电视剧" / "某剧 (2024)"
+    assert Path(result["library_root"]) == tmp_path.resolve() / "电视剧"
+
+
+def test_build_ops_rejects_path_outside_media_root(tmp_path, monkeypatch):
+    """不在任何媒体根目录下的下载目录，预览阶段就明确报错。"""
+    media_root = tmp_path / "Media"
+    media_root.mkdir()
+    outside = tmp_path / "外部下载" / "某剧"
+    outside.mkdir(parents=True)
+    video = outside / "某剧 - S01E01.mkv"
+    video.write_bytes(b"x")
+    _isolated_media_root(tmp_path, monkeypatch, media_root)
+
+    item = {"download_dir": str(outside.parent), "path": str(outside), "media_kind": "tv"}
+    plan = {
+        "kind": "tv", "title": "某剧", "year": "2024",
+        "seasons": [{"target": 1, "episodes": [{"path": str(video), "episode": 1}]}],
+    }
+    with pytest.raises(ValueError) as exc:
+        v2.build_ops(item, plan)
+    assert "待整理目录未登记到媒体根目录" in str(exc.value)
 
 
 # ---------- 信蜂：哈希不能冒充集号 / 续作目录映射到第 2 季 ----------
@@ -276,3 +355,18 @@ def test_sequel_folder_maps_to_second_season():
     assert v2._group_season_hint("信蜂【全25+SP】", 1, True) == 1
     # 只有一个本地组时不能凭 REVERSE 字样抢季号
     assert v2._group_season_hint("信蜂 REVERSE", 1, False) == 1
+
+
+# ---------- 外挂字幕标准化 ----------
+def test_subtitle_utf8_and_flags(tmp_path):
+    from subtitle_lang import detect, ensure_utf8, language_tag, subtitle_flags
+
+    sub = tmp_path / "show.zh-Hans.forced.srt"
+    text = "1\n00:00:01,000 --> 00:00:02,000\n这是简体中文对话\n"
+    sub.write_bytes(text.encode("gb18030"))
+    assert ensure_utf8(sub) is True
+    assert sub.read_bytes().startswith(b"1\n")
+    assert "简体" in sub.read_text(encoding="utf-8")
+    assert ensure_utf8(sub) is False
+    assert language_tag(detect(sub)) == "zh-Hans"
+    assert subtitle_flags(sub.name) == ".forced"

@@ -154,24 +154,30 @@ def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=
         # 分集剧照写到分集自己所在的目录（通常是 Season NN），
         # 只把公共的季海报留在剧集根目录，避免剧照又被堆在根目录里。
         # 命名按 Emby 文档：``{视频文件名}-thumb.jpg``，即与视频同名（含剧名与 SxxExx）。
+        from episode_mapping import build_mapping
+
         episode_paths = {}
         absolute = False
-        offsets = {}
+        episode_order = ""
         with connect() as conn:
             trow = conn.execute(
                 "SELECT episode_order FROM media_titles WHERE id=?", (media_id,)
             ).fetchone()
-            absolute = bool(trow and (trow["episode_order"] or "") == "absolute")
+            episode_order = (trow["episode_order"] or "") if trow else ""
+            absolute = episode_order == "absolute"
+            local_rows = []
             for row in conn.execute(
-                "SELECT season_number, episode_number, path FROM tv_episodes WHERE title_id=?",
-                (media_id,),
+                "SELECT season_number,episode_number,path,title,air_date,runtime,duration "
+                "FROM tv_episodes WHERE title_id=?", (media_id,)
             ).fetchall():
+                local_rows.append({
+                    "season_number": row["season_number"], "episode_number": row["episode_number"],
+                    "path": row["path"], "title": row["title"], "air_date": row["air_date"],
+                    "runtime": row["runtime"], "duration": row["duration"],
+                })
                 if row["path"]:
-                    episode_paths[(int(row["season_number"]), int(row["episode_number"]))] = \
-                        Path(row["path"])
-            if absolute:
-                from video_write import _absolute_offsets
-                offsets = _absolute_offsets(detail)
+                    episode_paths[(int(row["season_number"]), int(row["episode_number"]))] = Path(row["path"])
+            key_map = build_mapping(detail, local_rows, episode_order, media_id, conn)
         from video_scanner import is_remote_path
         from db import get_settings
         thumb_limit = 0
@@ -186,8 +192,6 @@ def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=
             # 绝对集号：TMDB 拆成多季，本地统一压在 Season 01，
             # 只有第 1 季对应本地目录，其他季不写季海报。
             local_season = 1 if absolute else num
-            if absolute and num not in offsets:
-                continue
             local_eps = [k for k in episode_paths if k[0] == local_season]
             if not local_eps:
                 continue
@@ -203,8 +207,8 @@ def save_artwork(media_id, media_type, detail, images_requested=None, overwrite=
                     still = ep.get("still_path")
                     if not (en and still):
                         continue
-                    key_ep = offsets[num] + int(en) if absolute else int(en)
-                    video = episode_paths.get((local_season, key_ep))
+                    target = key_map.get((num, int(en)))
+                    video = episode_paths.get(target) if target else None
                     if not video:
                         # 没有对应的本地视频就不写剧照，避免在剧集根目录堆
                         # 一堆 S00E01-thumb.jpg 这类无主图片

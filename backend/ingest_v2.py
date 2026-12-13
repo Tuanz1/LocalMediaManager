@@ -20,13 +20,13 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from config import VIDEO_EXTENSIONS
+from config import VIDEO_EXTENSIONS, is_junk_file_name
 from db import connect
 from file_ops import Progress, trash_paths
 from ingest import (
-    _ensure_intake_source, _natural_key, _numeric_episode_signals,
-    _register_intake_media, diff_provider, get_config,
+    _natural_key, _numeric_episode_signals, _register_intake_media, diff_provider,
 )
+import media_roots
 from services import get_settings
 from video_scanner import _dir_episode_info, parse_tv_path, parse_video_name, probe_video
 
@@ -83,7 +83,7 @@ def _dir_entries(path: Path) -> tuple[tuple[str, bool, str], ...]:
             with os.scandir(path) as it:
                 cached = tuple(
                     (entry.name, entry.is_file(), Path(entry.name).suffix.lower())
-                    for entry in it if not entry.name.startswith(".")
+                    for entry in it if not is_junk_file_name(entry.name)
                 )
         except OSError:
             cached = ()
@@ -212,7 +212,7 @@ def _walk_videos(root: Path, limit: int = 3000) -> list[Path]:
             continue
         # 先处理文件再入栈目录，保证达到 limit 时顺序与旧的 os.walk 基本一致。
         for entry in entries:
-            if not entry.is_file() or entry.name.startswith("."):
+            if not entry.is_file() or is_junk_file_name(entry.name):
                 continue
             if not entry.name.lower().endswith(suffixes):
                 continue
@@ -226,7 +226,7 @@ def _walk_videos(root: Path, limit: int = 3000) -> list[Path]:
             if len(found) >= limit:
                 return found
         for entry in reversed(entries):
-            if entry.is_dir() and not entry.name.startswith("."):
+            if entry.is_dir() and not is_junk_file_name(entry.name):
                 stack.append(Path(entry.path))
     return found
 
@@ -745,6 +745,98 @@ def _split_variant_sources(group: dict) -> None:
     group["sources"] = out
 
 
+_BARE_SEASON_DIR = re.compile(
+    r"^(?:[Ss]\s*\d{1,2}|season[\s._-]*\d{1,2}|\d{1,2})$", re.I)
+
+
+def _tmdb_season_count(item: dict) -> int | None:
+    """从本地缓存读 TMDB 正片季数，不发网络请求。
+
+    只认人工确认过的 tmdb_id（_tmdb_hint 的信任规则），避免拿机器猜的 id
+    误判季数。没确认过 / 没缓存时返回 None，合并退回保守规则。
+    """
+    # 季数只用于分组决策（且仍要求集号首尾相接），用整理时实际落库的 id 即可；
+    # _tmdb_hint 的「标题必须匹配」信任规则会把自动匹配但已确认整理的条目也挡掉。
+    choice = item.get("choice") or {}
+    tmdb_id = str(
+        choice.get("external_id") or choice.get("tmdb_id")
+        or _tmdb_hint(item).get("tmdb_id") or ""
+    )
+    if not tmdb_id:
+        return None
+    try:
+        from video_providers.cache import cache_get
+        lang = str(get_settings().get("tmdb_language") or "zh-CN")
+        detail = cache_get(f"tmdb:tv:{tmdb_id}:{lang}") or {}
+        count = sum(
+            1 for s in (detail.get("seasons") or [])
+            if int(s.get("season_number") or 0) > 0
+        )
+        return count or None
+    except Exception:
+        return None
+
+
+def _merge_continuous_bare_seasons(groups: list, tmdb_seasons: int | None = None) -> list:
+    """合并「一季被拆成多个目录 + 集号全局连续」的伪多季。
+
+    有些资源因播出间隔过长，把同一季拆成 S01(1-12)、S02(13-22) 两个目录，
+    TMDB 里实际只有一季。季归属以刮削结果为准，而不是只看文件夹叫什么。
+
+    判定分两档：
+    * TMDB 正片恰好 1 季（tmdb_seasons=1）：只要各组集号首尾相接、无重叠、
+      组数 ≤6 就合并；目录名可以是「第1季」「Season 2」等任意写法，首集也
+      不必从 1 开始（例如 S02(26-50) 是 S01(1-25) 的续季）。
+    * 无 TMDB 信息或多季（tmdb_seasons != 1）：退回收紧规则——
+      每组 key 必须是裸季目录名（S01 / Season 2 / 2），且合并后首集为 1，
+      避免误伤真正的多季合集。
+    """
+    if len(groups) < 2 or len(groups) > 6:
+        return groups
+    tmdb_single = tmdb_seasons == 1
+    if not tmdb_single:
+        if not all(_BARE_SEASON_DIR.match(str(g.get("key") or "").strip()) for g in groups):
+            return groups
+    ordered = sorted(
+        groups,
+        key=lambda g: (min(g["episode_numbers"]) if g.get("episode_numbers") else 1 << 30),
+    )
+    if any(not g.get("episode_numbers") for g in ordered):
+        return groups
+    seen = set()
+    # TMDB 只有一季时，首集未必是 1（资源可能缺前几集或首组就是续段），
+    # 但各组之间仍须首尾相接、无重叠。
+    expected = min(ordered[0]["episode_numbers"]) if tmdb_single else 1
+    for group in ordered:
+        eps = group["episode_numbers"]
+        if any(e in seen for e in eps):
+            return groups
+        if eps[0] != expected:
+            return groups
+        seen.update(eps)
+        expected = eps[-1] + 1
+    if not tmdb_single and ordered[0]["episode_numbers"][0] != 1:
+        return groups
+    merged = dict(ordered[0])
+    all_sources = []
+    all_eps = set()
+    total_count = 0
+    for group in ordered:
+        all_sources.extend(group["sources"])
+        all_eps.update(group["episode_numbers"])
+        total_count += group["count"]
+    merged["sources"] = all_sources
+    merged["episode_numbers"] = sorted(all_eps)
+    merged["count"] = total_count
+    merged["label"] = ordered[0]["label"]
+    merged["key"] = ordered[0]["key"]
+    merged["multi_source"] = True
+    merged["merged_from"] = [g["key"] for g in ordered]
+    if tmdb_single:
+        merged["season_hint"] = 1  # TMDB 只有一季，归到正片第 1 季
+    return [merged]
+
+
 def tv_groups(item_id: int) -> dict:
     """把节目的视频按「季组 → 来源 → 文件」三层聚合。"""
     item = _item(item_id)
@@ -864,6 +956,12 @@ def tv_groups(item_id: int) -> dict:
         group.pop("episodes", None)
         group["count"] = sum(s["count"] for s in sources)
         out_groups.append(group)
+    # 一季被拆成多个目录且集号全局连续 → 合并为一个季组。
+    # 季归属以刮削到的 TMDB 季数为准：TMDB 只有一季时连「第1季/第2季」
+    # 这类非裸目录名、以及首集不是 1 的续季段也一并合并；其余情况收紧规则。
+    out_groups = _merge_continuous_bare_seasons(
+        out_groups, tmdb_seasons=_tmdb_season_count(item)
+    )
     out_groups.sort(key=lambda g: (g["season_hint"] or 99, g["key"]))
 
     return {
@@ -990,30 +1088,43 @@ def normalize_plan(item: dict, payload: dict) -> dict:
     return plan
 
 
-def _tv_target_path(plan: dict, season_number: int, pick: dict) -> Path:
-    config = get_config()
-    root = Path(plan["download_dir"])
+def _target_category(item: dict, kind: str) -> str:
+    """迁移目标类目：动漫 / 剧场版动画 按 media_kind 细分，其余按旧 kind。"""
+    media_kind = str(item.get("media_kind") or "").strip()
+    if kind == "tv" and media_kind == "anime":
+        return "anime"
+    if kind == "movie" and media_kind == "anime_movie":
+        return "anime_movie"
+    return kind
+
+
+def _library_target(item: dict, kind: str) -> tuple[Path, int]:
+    """同一块硬盘上的媒体类目目录 + 对应的 library source id。"""
+    return media_roots.target_library_root(
+        item.get("path") or item.get("download_dir") or "", _target_category(item, kind))
+
+
+def _tv_target_path(plan: dict, season_number: int, pick: dict, root: Path) -> Path:
     show = _show_folder_name(plan["title"], plan["year"])
     episode = int(pick.get("episode") or 0)
     title = pick.get("title") or ""
     stem = f"{_safe_name(plan['title'])} - S{season_number:02d}E{episode:02d}"
     if title:
         stem += f" - {_safe_name(title)}"
-    return root / config["categories"]["tv"] / show / f"Season {season_number:02d}" / f"{stem}{Path(pick['path']).suffix.lower()}"
+    return root / show / f"Season {season_number:02d}" / f"{stem}{Path(pick['path']).suffix.lower()}"
 
 
 def build_ops(item: dict, plan: dict) -> dict:
     """把计划翻译成「源 → 目标」操作清单 + 删除清单，用于预览和执行。"""
     _clear_scan_caches()
-    config = get_config()
-    root = Path(item["download_dir"])
     ops: list[dict] = []
     deletes: list[dict] = []
     skipped: list[dict] = []
 
     if plan["kind"] == "movie":
+        library_root, source_id = _library_target(item, "movie")
         folder = _movie_folder_name(plan["title"], plan["year"])
-        base_dir = root / config["categories"]["movie"] / folder
+        base_dir = library_root / folder
         primary = plan.get("primary") or ""
         parts = [p for p in (plan.get("parts") or []) if p]
         multipart = len(parts) > 1
@@ -1044,14 +1155,15 @@ def build_ops(item: dict, plan: dict) -> dict:
             else:
                 skipped.append({"path": str(src), "reason": "非主版本，保留在下载目录"})
         return {"ops": _attach_sidecars(_dedupe_dst(ops)), "deletes": deletes, "skipped": skipped,
-                "target_root": str(base_dir)}
+                "target_root": str(base_dir), "library_root": str(library_root),
+                "source_id": source_id}
 
+    library_root, source_id = _library_target(item, "tv")
     season_count = len(plan.get("seasons") or [])
     for season in plan.get("seasons") or []:
         for pick in season.get("episodes") or []:
             src = Path(pick["path"])
-            dst = _tv_target_path({**plan, "download_dir": item["download_dir"]},
-                                  int(season["target"]), pick)
+            dst = _tv_target_path(plan, int(season["target"]), pick, library_root)
             ops.append({"src": str(src), "dst": str(dst), "role": "episode",
                         "season": int(season["target"]), "episode": int(pick["episode"])})
     chosen = {op["src"] for op in ops}
@@ -1064,10 +1176,11 @@ def build_ops(item: dict, plan: dict) -> dict:
         else:
             skipped.append({"path": str(video), "reason": "未采用的来源，保留在下载目录"})
     show = _show_folder_name(plan["title"], plan["year"])
-    target_root = root / config["categories"]["tv"] / show
+    target_root = library_root / show
     ops = _attach_sidecars(_dedupe_dst(ops))
     return {"ops": ops, "deletes": deletes, "skipped": skipped,
-            "target_root": str(target_root), "season_count": season_count}
+            "target_root": str(target_root), "library_root": str(library_root),
+            "source_id": source_id, "season_count": season_count}
 
 
 def _dedupe_dst(ops: list[dict]) -> list[dict]:
@@ -1153,11 +1266,29 @@ def _sidecar_roots(src: Path) -> list[Path]:
 
 @lru_cache(maxsize=8192)
 def _lang_extra(name: str) -> str:
-    """从 xxx.sc.ass / xxx.zh-Hans.srt 里取出语言后缀，拼回目标文件名。"""
+    """从 xxx.sc.ass / xxx.zh-Hans.srt 里取出语言后缀，拼回目标文件名。
+
+    与 subtitle_lang 的识别范围保持一致：两字母 ISO 码（.ja/.ko/.en/.zh）也要保留，
+    否则关掉「规范字幕名」时 `.ja.ass` 搬过去会丢掉语言标记，Emby 里又变成空语言。
+    """
     stem = Path(name).stem
     match = re.search(
-        r"[._\-\s](sc|tc|chs|cht|zh-hans|zh-hant|zh|chi|jpn|jp|eng)(?=[._\-\s]|$)", stem, re.I)
+        r"[._\-\s](sc|tc|chs|cht|zh-hans|zh-hant|zh-cn|zh-tw|zh-hk|zh-sg|zh|chi|zho|cmn"
+        r"|ja|jap|jp|jpn|ko|kor|en|eng)(?=[._\-\s]|$)", stem, re.I)
     return f".{match.group(1).lower()}" if match else ""
+
+
+def _normalized_subtitle_extra(side: Path) -> str:
+    """Emby/Jellyfin 标准外挂字幕后缀：.zh-Hans.forced.ass 这种形式。"""
+    from subtitle_lang import detect, language_tag, subtitle_flags
+
+    ext = side.suffix.lower()
+    label = detect(side)
+    tag = language_tag(label)
+    flags = subtitle_flags(side.name)
+    if tag:
+        return f".{tag}{flags}{ext}"
+    return f"{flags}{ext}" if flags else ext
 
 
 def _sidecar_plan(src: Path, final: Path, episode: int = 0,
@@ -1224,7 +1355,10 @@ def _sidecar_plan(src: Path, final: Path, episode: int = 0,
 
     plans: list[tuple[Path, Path]] = []
     used: set[str] = set()
+    normalize_subs = str(get_settings().get("normalize_subtitle_names", "1")) != "0"
     for side, extra in hits:
+        if side.suffix.lower() in _SUBTITLE_SUFFIXES and normalize_subs:
+            extra = _normalized_subtitle_extra(side)
         # 后缀必须保住：.ass 文件不能搬成没有扩展名的文件
         if not extra.lower().endswith(side.suffix.lower()):
             extra += side.suffix.lower()
@@ -1266,7 +1400,14 @@ def _move_with_sidecars(src: Path, dst: Path, episode: int = 0,
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(side), str(target))
-            notes.append(side.name)
+            if target.suffix.lower() in _SUBTITLE_SUFFIXES:
+                from subtitle_lang import ensure_utf8
+                if ensure_utf8(target):
+                    notes.append(f"{side.name}（已转 UTF-8）")
+                else:
+                    notes.append(side.name)
+            else:
+                notes.append(side.name)
         except OSError:
             continue
     return notes
@@ -1327,6 +1468,14 @@ def apply_plan(item_id: int, report=None, cancelled=None, precomputed: dict | No
     plan = item.get("plan") or {}
     if not plan:
         raise ValueError("还没有可执行的计划，请先完成整理步骤")
+    # 目标条目已锁定则拒绝整理，避免破坏已整理好的资源。
+    if item.get("media_id"):
+        with connect() as conn:
+            locked = conn.execute(
+                "SELECT locked FROM media_titles WHERE id=?", (item["media_id"],)
+            ).fetchone()
+        if locked and locked["locked"]:
+            raise ValueError("目标条目已锁定，请先解锁再整理")
     result = precomputed or build_ops(item, plan)
     ops = result.get("ops") or []
     deletes = result.get("deletes") or []
@@ -1389,15 +1538,17 @@ def apply_plan(item_id: int, report=None, cancelled=None, precomputed: dict | No
         "score": 100,
     }, ensure_ascii=False)
     target_root = Path(result["target_root"])
+    library_root = Path(result.get("library_root") or target_root.parent)
+    source_id = int(result.get("source_id") or 0)
     if moved and target_root.exists():
         try:
-            category = "movie" if plan["kind"] == "movie" else "tv"
-            source_id = _ensure_intake_source(
-                target_root.parent, category, get_config()["categories"][category])
+            if not source_id:
+                # 旧预览结果没有带上 library source：按同盘类目重新定位一次
+                library_root, source_id = _library_target(item, plan["kind"])
             reg_item = dict(item)
             reg_item["choice_json"] = choice_json
             media_id = _register_intake_media(
-                reg_item, str(target_root), source_id, str(target_root.parent),
+                reg_item, str(target_root), source_id, str(library_root),
                 media_id=item.get("media_id") or None, replace=bool(item.get("media_id")),
             ) or 0
             _, scrape_note = _scrape_after_apply(plan, media_id)

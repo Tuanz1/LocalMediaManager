@@ -18,18 +18,19 @@ import emby
 import playlists
 import services
 import video_duplicates
+import video_franchises
 from config import DATA_DIR
 from db import connect, get_settings, init_db, now, row_to_dict, set_setting
 from metadata import field_snapshot, read_metadata
 import organizer
 from organizer import plan as organize_plan
 from scanner import scan_source
-from video_scanner import scan_video_source, regroup_tv_titles, remote_fs_type
+from video_scanner import scan_video_source, regroup_tv_titles, remote_fs_type, source_tree_signature
 from scrapers import get_scraper, list_providers
 from tasks import manager
 
 init_db()
-app = FastAPI(title="Emby Media Manager", version="0.4.0")
+app = FastAPI(title="Emby Media Manager", version="0.5.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -190,7 +191,8 @@ def pick_folder(body: FolderDialogIn | None = None):
 
 
 @app.get("/api/sources")
-def sources():
+def sources(include_download: int = 0):
+    where = "" if include_download else "WHERE s.role != 'download'"
     with connect() as conn:
         rows = conn.execute(
             "SELECT s.*, "
@@ -198,9 +200,46 @@ def sources():
             "(SELECT COUNT(*) FROM movie_files mf WHERE mf.source_id=s.id) AS movie_count, "
             "(SELECT COUNT(*) FROM tv_episodes te WHERE te.source_id=s.id) AS episode_count, "
             "(SELECT COUNT(*) FROM media_titles mt WHERE mt.source_id=s.id) AS title_count "
-            "FROM sources s ORDER BY s.id"
+            f"FROM sources s {where} ORDER BY s.id"
         ).fetchall()
     return [row_to_dict(r) for r in rows]
+
+
+@app.get("/api/roots")
+def media_roots_list():
+    import media_roots
+    return media_roots.list_roots()
+
+
+@app.post("/api/roots")
+def media_roots_add(body: dict):
+    import media_roots
+    try:
+        return media_roots.create_root(
+            body.get("path") or "", body.get("name") or "",
+            create_download=bool(body.get("create_download", True)),
+            dry_run=bool(body.get("dry_run", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/roots/{root_id}/repair")
+def media_roots_repair(root_id: int):
+    import media_roots
+    try:
+        return media_roots.repair_root(root_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/roots/{root_id}")
+def media_roots_delete(root_id: int, purge: int = 0):
+    import media_roots
+    try:
+        return media_roots.unregister_root(root_id, bool(purge))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/sources/probe-cloud")
@@ -277,9 +316,68 @@ def delete_source(source_id: int):
                 conn.execute(
                     f"DELETE FROM {table} WHERE owner_type='title' AND owner_id=?", (title_id,)
                 )
+        conn.executemany("DELETE FROM media_themes WHERE title_id=?", [(i,) for i in title_ids])
         conn.executemany("DELETE FROM media_titles WHERE id=?", [(i,) for i in title_ids])
         conn.execute("DELETE FROM sources WHERE id=?", (source_id,))
     return {"ok": True}
+
+
+def _flow_on(settings, key):
+    return str(settings.get(key) or "0") == "1"
+
+
+def _auto_organize_music_source(source, settings, report, cancelled):
+    """Organize freshly scraped tracks in one source using the saved template."""
+    template = settings.get("organize_template") or ""
+    if not template:
+        return {"skipped": True, "message": "未设置整理模板"}
+    tracks = services.get_tracks(
+        "WHERE source_id=? AND scraped=1", (source["id"],), limit=100000
+    )
+    if not tracks:
+        return {"skipped": True, "message": "没有已刮削曲目"}
+    plans = organize_plan(
+        tracks, template, source["path"], settings.get("collision_policy") or "skip"
+    )
+    return services.execute_organize(plans, None, report, cancelled)
+
+
+def _run_scan_automation(source, settings, report, cancelled):
+    """Run the configured post-scan pipeline for one source.
+
+    Stage 1 (scan) is always enabled. Stage 2/3 are independent switches but
+    stage 3 implies stage 2, enforced by both the settings UI and this guard.
+    """
+    media_type = source["media_type"] or "music"
+    if media_type not in ("music", "movie", "tv"):
+        media_type = "music"
+    if cancelled and cancelled():
+        return {}
+    scrape = _flow_on(settings, f"auto_{media_type}_scrape")
+    organize = _flow_on(settings, f"auto_{media_type}_organize") and scrape
+    if not scrape:
+        return {}
+    try:
+        if media_type == "music":
+            result = services.auto_scrape(
+                {"source_id": source["id"]}, report, cancelled
+            )
+            org = _auto_organize_music_source(source, settings, report, cancelled) if organize else None
+        else:
+            from video_auto import auto_scrape_video
+
+            options = {"source_id": source["id"]}
+            if organize:
+                options["organize"] = "1"
+            result = auto_scrape_video(media_type, options, report, cancelled)
+            org = None
+    except Exception as exc:  # noqa: BLE001 自动化失败不能回滚已完成的扫描
+        return {"error": str(exc), "message": f"自动化失败：{str(exc)[:80]}"}
+    message = str(result.get("message") or "自动刮削完成")
+    if org and not org.get("skipped"):
+        done = org.get("done") or org.get("applied") or 0
+        message += f"；自动整理 {done} 项"
+    return {"message": message, "result": result, "organize": org}
 
 
 @app.post("/api/scan")
@@ -293,25 +391,74 @@ def scan(source_id: int | None = None, body: SourceRefIn | None = None):
             rows = conn.execute("SELECT * FROM sources").fetchall()
     if not rows:
         raise HTTPException(404, "没有可扫描的数据源")
+    # 下载暂存目录不参与媒体库扫描，需走「下载整理」。
+    download_rows = [r for r in rows if r["role"] == "download"]
+    if sid and download_rows:
+        raise HTTPException(400, "下载暂存目录不参与媒体库扫描，请在「下载整理」中处理")
+    rows = [r for r in rows if r["role"] != "download"]
+    if not rows:
+        raise HTTPException(404, "没有可扫描的数据源")
 
     def worker(report, cancelled):
         errors, added, updated, removed, duplicates = [], 0, 0, 0, 0
+        settings = get_settings()
+        automation = []
+        skipped = 0
         for i, source in enumerate(rows, 1):
             if report:
                 report(message=f"扫描数据源 {i}/{len(rows)}：{source['name']}")
             scan_fn = scan_source if (source["media_type"] or "music") == "music" else scan_video_source
-            result = scan_fn(source["id"], source["path"], report, cancelled)
+            signature = ""
+            cached_result = None
+            if scan_fn is scan_source:
+                # Music sources do not have their own fingerprint cache; do it
+                # here so an unchanged folder skips parsing just like video.
+                signature = source_tree_signature(Path(source["path"]))
+                with connect() as conn:
+                    cached = conn.execute(
+                        "SELECT signature,result_json FROM scan_source_cache WHERE source_id=?",
+                        (source["id"],),
+                    ).fetchone()
+                if cached and cached["signature"] == signature and cached["result_json"]:
+                    try:
+                        cached_result = json.loads(cached["result_json"])
+                    except (ValueError, TypeError):
+                        cached_result = None
+            if cached_result is not None:
+                if report:
+                    report(message=f"{source['name']}：目录未变更，跳过扫描")
+                result = {**cached_result, "skipped": True}
+            else:
+                result = scan_fn(source["id"], source["path"], report, cancelled)
+                if scan_fn is scan_source and signature:
+                    with connect() as conn:
+                        conn.execute(
+                            "INSERT INTO scan_source_cache(source_id,signature,result_json,updated_at) "
+                            "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
+                            "signature=excluded.signature, result_json=excluded.result_json, "
+                            "updated_at=excluded.updated_at",
+                            (source["id"], signature, json.dumps(result, ensure_ascii=False), now()),
+                        )
             added += result["added"]
             updated += result["updated"]
             removed += result["removed"]
             duplicates += int(result.get("duplicates") or 0)
+            skipped += (int(result.get("total") or 0) if result.get("skipped")
+                        else int(result.get("unchanged") or 0))
             errors.extend(result["errors"])
             if source["media_type"] == "tv":
                 regroup_tv_titles(source["id"])
+            auto = _run_scan_automation(source, settings, report, cancelled)
+            if auto:
+                automation.append(f"{source['name']}：{auto.get('message') or '已完成'}")
         message = f"扫描完成：新增 {added}，更新 {updated}，移除 {removed}"
         if duplicates:
             message += f"，同集重复 {duplicates}（已保留画质最好的一份，文件未删除）"
-        return {"errors": errors, "message": message}
+        if skipped and not (added or updated or removed):
+            message += f"；{skipped} 个文件未变更，已跳过"
+        if automation:
+            message += "；自动化：" + "；".join(automation)
+        return {"errors": errors, "message": message, "automation": automation}
 
     return {"task_id": manager.run("scan", worker)}
 
@@ -345,7 +492,7 @@ def cancel_task(task_id: int):
 SORT_COLUMNS = {
     "title": "title", "artist": "artist", "album": "album",
     "year": "year", "format": "format", "duration": "duration",
-    "rel_path": "rel_path",
+    "rel_path": "rel_path", "has_lyrics": "has_lyrics",
 }
 
 
@@ -357,6 +504,7 @@ def tracks(
     genre: str = "",
     q: str = "",
     scraped: str = "",
+    lyrics: str = "",
     page: int = 1,
     size: int = 50,
     sort: str = "title",
@@ -373,6 +521,12 @@ def tracks(
     if scraped in ("0", "1"):
         clauses.append("scraped=?")
         params.append(int(scraped))
+    if lyrics == "0":
+        clauses.append("(lyrics IS NULL OR TRIM(lyrics)='')")
+    elif lyrics == "1":
+        clauses.append("(lyrics IS NOT NULL AND TRIM(lyrics)!='')")
+    elif lyrics == "short":
+        clauses.append("(lyrics IS NOT NULL AND TRIM(lyrics)!='' AND LENGTH(TRIM(lyrics)) < 100)")
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     limit = 10**9 if size <= 0 else size
     offset = 0 if size <= 0 else (page - 1) * size
@@ -445,6 +599,19 @@ def filters():
                 "SELECT scraped, COUNT(*) FROM tracks GROUP BY scraped ORDER BY scraped"
             ).fetchall()
         ]
+        lyric_row = conn.execute(
+            "SELECT "
+            "SUM(CASE WHEN lyrics IS NULL OR TRIM(lyrics)='' THEN 1 ELSE 0 END) AS missing, "
+            "SUM(CASE WHEN lyrics IS NOT NULL AND TRIM(lyrics)!='' THEN 1 ELSE 0 END) AS has, "
+            "SUM(CASE WHEN lyrics IS NOT NULL AND TRIM(lyrics)!='' AND LENGTH(TRIM(lyrics)) < 100 "
+            "THEN 1 ELSE 0 END) AS short "
+            "FROM tracks"
+        ).fetchone()
+        result["lyrics"] = [
+            {"value": "0", "count": lyric_row["missing"]},
+            {"value": "1", "count": lyric_row["has"]},
+            {"value": "short", "count": lyric_row["short"]},
+        ]
     return result
 
 
@@ -458,8 +625,8 @@ MEDIA_SORT_COLUMNS = {
 }
 
 
-def _media_list(media_type, source_id=None, q="", year="", scraped="", page=1,
-                size=50, sort="title", order="asc"):
+def _media_list(media_type, source_id=None, q="", year="", scraped="", locked="",
+                page=1, size=50, sort="title", order="asc"):
     clauses, params = ["mt.media_type=?"], [media_type]
     if source_id:
         clauses.append("mt.source_id=?")
@@ -473,12 +640,45 @@ def _media_list(media_type, source_id=None, q="", year="", scraped="", page=1,
     if scraped in ("0", "1"):
         clauses.append("mt.scraped=?")
         params.append(int(scraped))
+    if locked in ("0", "1"):
+        clauses.append("mt.locked=?")
+        params.append(int(locked))
     where = "WHERE " + " AND ".join(clauses)
     column = MEDIA_SORT_COLUMNS.get(sort, "mt.title")
     direction = "DESC" if order.lower() == "desc" else "ASC"
     offset = 0 if size <= 0 else (page - 1) * size
     limit = 10**9 if size <= 0 else size
+    cache_key = json.dumps(
+        [media_type, source_id, q, year, scraped, locked, page, size, sort, order],
+        ensure_ascii=False,
+    )
     with connect() as conn:
+        # Cache fingerprint = underlying row counts + newest modification time.
+        # Scrape/scan/refresh all touch one of these, so the cache invalidates
+        # naturally without a hand-maintained list of invalidation call sites.
+        fp = conn.execute(
+            "SELECT "
+            "(SELECT COUNT(*) FROM media_titles WHERE media_type=?), "
+            "(SELECT COALESCE(MAX(updated_at),'') FROM media_titles WHERE media_type=?), "
+            "(SELECT COALESCE(MAX(locked_at),'') FROM media_titles WHERE media_type=?), "
+            "(SELECT COUNT(*) FROM movie_files), "
+            "(SELECT COALESCE(MAX(updated_at),'') FROM movie_files), "
+            "(SELECT COUNT(*) FROM tv_episodes), "
+            "(SELECT COALESCE(MAX(updated_at),'') FROM tv_episodes), "
+            "(SELECT COALESCE(MAX(last_scan_at),'') FROM sources)",
+            (media_type, media_type, media_type),
+        ).fetchone()
+        fingerprint = "|".join(str(v) for v in fp)
+        hit = conn.execute(
+            "SELECT result_json FROM media_list_cache WHERE cache_key=? AND fingerprint=?",
+            (cache_key, fingerprint),
+        ).fetchone()
+        if hit:
+            try:
+                return json.loads(hit["result_json"])
+            except (ValueError, TypeError):
+                pass
+
         total = conn.execute(
             f"SELECT COUNT(*) FROM media_titles mt {where}", tuple(params)
         ).fetchone()[0]
@@ -504,7 +704,24 @@ def _media_list(media_type, source_id=None, q="", year="", scraped="", page=1,
             """,
             tuple(params) + (limit, offset),
         ).fetchall()
-    return {"total": total, "items": [row_to_dict(r) for r in rows]}
+    items = []
+    for row in rows:
+        data = row_to_dict(row)
+        data["has_poster"] = _poster_ready(data)
+        items.append(data)
+    result = {"total": total, "items": items}
+    try:
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO media_list_cache(cache_key,fingerprint,result_json,updated_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(cache_key) DO UPDATE SET "
+                "fingerprint=excluded.fingerprint, result_json=excluded.result_json, "
+                "updated_at=excluded.updated_at",
+                (cache_key, fingerprint, json.dumps(result, ensure_ascii=False, default=str), now()),
+            )
+    except Exception:  # noqa: BLE001 缓存失败不影响本次响应
+        pass
+    return result
 
 
 @app.get("/api/media/filters")
@@ -531,16 +748,61 @@ def media_filters(media_type: str = "movie"):
     return result
 
 
+@app.get("/api/media/franchises")
+def media_franchises(page: int = 1, size: int = 0, sort: str = "name", order: str = "asc"):
+    """系列电影海报墙：按 franchise 聚合成员电影，海报缺失时回退到成员海报。
+
+    必须在 /api/media/{media_id} 之前注册，否则 "franchises" 会被当成整数 id。
+    """
+    return video_franchises.list_franchises(
+        page=page, size=size, sort=sort, order=order, poster_ready=_poster_ready,
+    )
+
+
+@app.get("/api/media/franchises/{franchise_id}/poster")
+def franchise_poster(franchise_id: int):
+    """系列自身落盘的海报；文件缺失时回退到第一部成员电影的海报。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT poster_path FROM movie_franchises WHERE id=?", (franchise_id,)
+        ).fetchone()
+        member = conn.execute(
+            "SELECT id, poster_path, tmdb_id, media_type FROM media_titles "
+            "WHERE franchise_id=? AND media_type IN ('movie','movie_series') "
+            "ORDER BY CASE WHEN COALESCE(franchise_order, 0) > 0 THEN 0 ELSE 1 END, "
+            "franchise_order, year, id LIMIT 1",
+            (franchise_id,),
+        ).fetchone()
+    raw = row["poster_path"] if row else ""
+    path = Path(raw) if raw else None
+    if path and path.is_file():
+        return FileResponse(path, media_type="image/jpeg", headers=IMAGE_HEADERS)
+    if member:
+        return media_poster(member["id"])
+    return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
+
+
+@app.post("/api/media/{media_id}/kind")
+def media_kind(media_id: int, body: dict):
+    """在 movie / movie_series 之间切换电影归类（媒体库 media_titles 侧）。"""
+    try:
+        return video_franchises.set_media_kind(media_id, (body or {}).get("kind"))
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
 @app.get("/api/movies")
 def movies(source_id: int | None = None, q: str = "", year: str = "", scraped: str = "",
-           page: int = 1, size: int = 50, sort: str = "title", order: str = "asc"):
-    return _media_list("movie", source_id, q, year, scraped, page, size, sort, order)
+           locked: str = "", page: int = 1, size: int = 50, sort: str = "title", order: str = "asc"):
+    return _media_list("movie", source_id, q, year, scraped, locked, page, size, sort, order)
 
 
 @app.get("/api/tv/shows")
 def tv_shows(source_id: int | None = None, q: str = "", year: str = "", scraped: str = "",
-             page: int = 1, size: int = 50, sort: str = "title", order: str = "asc"):
-    return _media_list("tv", source_id, q, year, scraped, page, size, sort, order)
+             locked: str = "", page: int = 1, size: int = 50, sort: str = "title", order: str = "asc"):
+    return _media_list("tv", source_id, q, year, scraped, locked, page, size, sort, order)
 
 
 def _season_rows_with_counts(conn, show_id):
@@ -861,6 +1123,7 @@ def media_detail(media_id: int):
             "SELECT * FROM media_credits WHERE owner_type='title' AND owner_id=? ORDER BY order_index",
             (media_id,),
         ).fetchall()]
+    data["has_poster"] = _poster_ready(data)
     return data
 
 
@@ -981,21 +1244,115 @@ _PLACEHOLDER_PNG = bytes.fromhex(
 IMAGE_HEADERS = {"Cache-Control": "no-cache, max-age=0"}
 
 
+def _cached_poster_url(title):
+    """从本地 provider 缓存取海报直链（只读、不联网）。
+
+    远程/云盘条目无法把海报写进媒体目录，DB 的 poster_path 因此为空；
+    但条目已经刮削过，TMDB 详情缓存在本地。列表和详情可以据此走
+    /api/image-proxy 显示远端海报，而不必重新联网刮削或写远端文件。
+    """
+    if not title:
+        return ""
+    tmdb_id = str(title.get("tmdb_id") or "").strip()
+    if not tmdb_id:
+        return ""
+    kind = "movie" if title.get("media_type") == "movie" else "tv"
+    try:
+        from video_providers.cache import CACHE_DIR
+        candidates = sorted(CACHE_DIR.glob(f"tmdb_{kind}_{tmdb_id}_*.json"), reverse=True)
+        for path in candidates:
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                data = payload.get("data") or payload
+                url = data.get("poster_url") or ""
+                if not url and data.get("poster_path"):
+                    raw = str(data["poster_path"])
+                    url = (raw if raw.startswith("http")
+                           else "https://image.tmdb.org/t/p/w780/" + raw.lstrip("/"))
+                if url and "image.tmdb.org" in url:
+                    return url
+            except (OSError, ValueError, TypeError):
+                continue
+    except Exception:  # noqa: BLE001 缓存不可读时静默回退到占位图
+        pass
+    return ""
+
+
+def _poster_ready(title):
+    """条目是否有可显示的海报：本地已落盘，或能从本地缓存拿到远端直链。"""
+    raw = (title or {}).get("poster_path")
+    if raw:
+        try:
+            if Path(raw).is_file():
+                return True
+        except (OSError, TypeError):
+            pass
+    return bool(_cached_poster_url(title))
+
+
 @app.get("/api/media/{media_id}/poster")
 def media_poster(media_id: int):
-    """Serve the locally downloaded poster for list/thumbnail display."""
+    """Serve the poster for list/thumbnail display.
+
+    优先本地文件；云盘/远程条目本地写不进海报时，回退到已缓存的 TMDB
+    海报直链并走 /api/image-proxy，避免「刮削过却显示不出图片」。
+    """
     try:
         with connect() as conn:
             row = conn.execute(
-                "SELECT poster_path FROM media_titles WHERE id=?", (media_id,)
+                "SELECT * FROM media_titles WHERE id=?", (media_id,)
             ).fetchone()
-        path = Path(row["poster_path"]) if row and row["poster_path"] else None
+        data = row_to_dict(row) if row else {}
+        path = Path(data["poster_path"]) if data.get("poster_path") else None
         if path and path.is_file():
             return FileResponse(path, media_type="image/jpeg", headers=IMAGE_HEADERS)
+        url = _cached_poster_url(data)
+        if url:
+            return RedirectResponse(
+                f"/api/image-proxy?url={urllib.parse.quote(url, safe='')}"
+            )
     except (sqlite3.Error, OSError):
         # Transient DB/IO contention must not surface as a broken <img>.
         pass
     return Response(content=_PLACEHOLDER_PNG, media_type="image/png", headers=IMAGE_HEADERS)
+
+
+@app.post("/api/media/{media_id}/open-folder")
+def media_open_folder(media_id: int):
+    """用系统文件管理器打开该条目第一个文件所在的目录。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT media_type FROM media_titles WHERE id=?", (media_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "影视条目不存在")
+        if row["media_type"] == "movie":
+            frow = conn.execute(
+                "SELECT path FROM movie_files WHERE title_id=? ORDER BY id LIMIT 1",
+                (media_id,),
+            ).fetchone()
+        else:
+            frow = conn.execute(
+                "SELECT path FROM tv_episodes WHERE title_id=? "
+                "ORDER BY season_number, episode_number, id LIMIT 1",
+                (media_id,),
+            ).fetchone()
+        roots = [r["path"] for r in conn.execute("SELECT path FROM sources").fetchall()]
+    if not frow or not frow["path"]:
+        raise HTTPException(400, "该条目没有可用的文件路径")
+    # 用刮削侧同一套规则定位剧集/电影根目录（跨过 Season NN 与网盘分区目录），
+    # 否则「打开节目所在目录」会落进 Specials / Season 01 这种季子目录。
+    import video_artwork
+    root, _sample = video_artwork._media_root(row["media_type"], media_id)
+    folder = Path(root) if root else Path(frow["path"]).parent
+    if not folder.is_dir():
+        folder = Path(frow["path"]).parent
+    try:
+        import system_open
+        system_open.open_in_file_manager(folder, roots)
+    except Exception as exc:  # noqa: BLE001 系统差异统一转成可读错误
+        raise HTTPException(500, f"打开目录失败：{exc}")
+    return {"ok": True, "path": str(folder)}
 
 
 @app.get("/api/media/credits/{credit_id}/photo")
@@ -1118,6 +1475,7 @@ class VideoApplyIn(BaseModel):
     score: float = 0
     download_images: bool | None = None
     generate_nfo: bool | None = None
+    overwrite_artwork: bool | None = None  # 手动刮削默认覆盖已有海报（None 视为 True）
     as_task: bool = False  # True = 后台任务，返回 task_id 供右下角进度浮层跟踪
     fetch_detail: bool = False  # True = 后端在任务内自行取详情并全量写入；前端选完候选即可确定，不必等详情加载
     auto_organize: bool = True  # 整理目录里单条刮削/人工比对传 False：只写元数据，文件留到批量整理再迁移
@@ -1142,6 +1500,10 @@ class TvCompareIn(BaseModel):
 class TvCompareApplyIn(BaseModel):
     media_id: int
     mappings: list = []
+
+
+class EpisodeMappingIn(BaseModel):
+    items: list = []
 
 
 @app.post("/api/scrape/video/search")
@@ -1218,6 +1580,11 @@ def video_apply(body: VideoApplyIn):
             "images": body.images,
             "query": body.query,
             "score": body.score,
+            # 手动刮削默认覆盖已有海报/背景图：用户点「重新刮削」就是为了让
+            # 磁盘上那张错的图被换掉；后台自动刮削仍按设置里的 overwrite_artwork 走。
+            "overwrite_artwork": True if body.overwrite_artwork is None else body.overwrite_artwork,
+            # 手动刮削即「重新刮削」，主题曲也一并重取。
+            "overwrite_themes": True,
         }
         if body.download_images is not None:
             options["download_images"] = body.download_images
@@ -1291,11 +1658,40 @@ def video_apply(body: VideoApplyIn):
 
 @app.post("/api/scrape/tv/compare")
 def tv_compare(body: TvCompareIn):
-    """Compare local episode files against the provider's episode list."""
+    """Compare local episode files against the provider's episode list.
+
+    搜索页只需要「有无缺集」这个结论，因此把完整比较结果按指纹缓存进 SQLite；
+    只有媒体元数据、分集文件或数据源扫描时间变化时才重算。刷新按钮走
+    ``refresh=true``，会先增量重扫本剧目录再覆盖缓存。
+    """
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT mt.*, s.last_scan_at, "
+            " (SELECT MAX(updated_at) FROM tv_episodes WHERE title_id=mt.id) AS ep_updated, "
+            " (SELECT COUNT(*) FROM tv_episodes WHERE title_id=mt.id) AS ep_count "
+            "FROM media_titles mt JOIN sources s ON s.id=mt.source_id "
+            "WHERE mt.id=?", (body.media_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "影视条目不存在")
+        fingerprint = "|".join(str(row[k] or "") for k in (
+            "updated_at", "last_scan_at", "tmdb_id", "episode_order",
+            "episode_count", "ep_updated", "ep_count",
+        ))
+        if not body.refresh:
+            hit = conn.execute(
+                "SELECT result_json FROM media_tv_compare_cache "
+                "WHERE media_id=? AND fingerprint=?", (body.media_id, fingerprint)
+            ).fetchone()
+            if hit:
+                try:
+                    return json.loads(hit["result_json"])
+                except (ValueError, TypeError):
+                    pass
+
     try:
         import video_scrape
-        # 刷新比较时先增量重扫该剧目录：扫盘非实时，补录的某一季若还没入库，
-        # 比较会误报为缺集。refresh 只在用户主动刷新/首次打开时触发，范围限本剧。
+        # refresh 时先增量重扫该剧目录：补录的某一季若还没入库，比较会误报为缺集。
         refreshed = None
         if body.refresh:
             try:
@@ -1308,13 +1704,84 @@ def tv_compare(body: TvCompareIn):
         )
         if refreshed is not None:
             result["refreshed"] = refreshed
-        return result
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     except RuntimeError as exc:
         raise HTTPException(400, str(exc))
     except Exception as exc:
         raise HTTPException(500, f"剧集比较失败：{exc}")
+
+    try:
+        payload = json.dumps(result, ensure_ascii=False, default=str)
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO media_tv_compare_cache(media_id,fingerprint,result_json,updated_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET "
+                "fingerprint=excluded.fingerprint, result_json=excluded.result_json, "
+                "updated_at=excluded.updated_at",
+                (body.media_id, fingerprint, payload, now()),
+            )
+    except Exception:  # noqa: BLE001 缓存失败不影响本次比较结果
+        pass
+    return result
+
+
+@app.get("/api/media/{media_id}/episode-mapping")
+def episode_mapping_list(
+    media_id: int, provider: str = "tmdb", external_id: str = ""
+):
+    """TMDB 分集 ↔ 本地分集映射，含置信度、证据与人工确认状态。"""
+    try:
+        import video_scrape
+        return video_scrape.tv_mapping_report(media_id, provider, external_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc))
+    except Exception as exc:
+        raise HTTPException(500, f"映射报告失败：{exc}")
+
+
+@app.post("/api/media/{media_id}/episode-mapping")
+def episode_mapping_save(media_id: int, body: EpisodeMappingIn):
+    """保存用户对映射的确认/否决；status=auto 表示清除人工覆盖。
+
+    body.items 每项：tmdb_season, tmdb_episode, local_season, local_episode,
+    status(confirmed|rejected|auto), confidence, evidence。
+    """
+    saved = 0
+    with connect() as conn:
+        for item in body.items or []:
+            try:
+                ts, te = int(item.get("tmdb_season")), int(item.get("tmdb_episode"))
+            except (TypeError, ValueError):
+                continue
+            if not ts or not te:
+                continue
+            status = str(item.get("status") or "confirmed")
+            if status not in ("auto", "confirmed", "rejected"):
+                status = "confirmed"
+            if status == "auto":
+                conn.execute(
+                    "DELETE FROM episode_mapping_overrides "
+                    "WHERE media_id=? AND tmdb_season=? AND tmdb_episode=?",
+                    (media_id, ts, te),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO episode_mapping_overrides("
+                    "media_id,tmdb_season,tmdb_episode,local_season,local_episode,"
+                    "status,confidence,evidence,updated_at) VALUES(?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(media_id,tmdb_season,tmdb_episode) DO UPDATE SET "
+                    "local_season=excluded.local_season,local_episode=excluded.local_episode,"
+                    "status=excluded.status,confidence=excluded.confidence,"
+                    "evidence=excluded.evidence,updated_at=excluded.updated_at",
+                    (media_id, ts, te, item.get("local_season"), item.get("local_episode"),
+                     status, float(item.get("confidence") or 0),
+                     str(item.get("evidence") or ""), now()),
+                )
+            saved += 1
+    return {"saved": saved, "media_id": media_id}
 
 
 @app.post("/api/scrape/tv/compare/apply")
@@ -1344,6 +1811,31 @@ def video_edit(media_id: int, body: VideoEditIn):
         raise HTTPException(400, str(exc))
     except Exception as exc:
         raise HTTPException(500, f"编辑失败：{exc}")
+
+
+@app.put("/api/media/{media_id}/lock")
+def media_lock_toggle(media_id: int, body: dict):
+    """条目级加锁/解锁；加锁需要当前满足完整性条件，解锁写 lock_reason='手动解锁'。"""
+    import media_lock
+    try:
+        return media_lock.set_lock(
+            media_id, bool(body.get("locked")), bool(body.get("force")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/maintenance/locks/refresh")
+def maintenance_locks_refresh(body: dict):
+    """后台全量/按源复检加锁状态（只评估 scraped=1 的条目）。"""
+    import media_lock
+    source_id = body.get("source_id")
+    force = bool(body.get("force"))
+    task_id = manager.run(
+        "locks_refresh",
+        lambda report, cancelled: media_lock.refresh_locks(
+            int(source_id) if source_id else None, force=force),
+    )
+    return {"task_id": task_id}
 
 
 @app.post("/api/media/batch-edit")
@@ -1447,6 +1939,100 @@ class MediaArtworkIn(BaseModel):
 
 class MediaDeleteIn(BaseModel):
     confirm: str = ""
+    force: bool = False
+
+
+class MediaRefreshBatchIn(BaseModel):
+    ids: list[int]
+
+
+class OpenPathIn(BaseModel):
+    path: str
+
+
+def _open_registered_file_folder(raw_path, roots):
+    """打开某个已入库文件所在目录；路径必须在媒体库表中存在。"""
+    raw = (raw_path or "").strip()
+    if not raw:
+        raise HTTPException(400, "缺少文件路径")
+    with connect() as conn:
+        actual = None
+        for table in ("movie_files", "tv_episodes", "tracks"):
+            row = conn.execute(
+                f"SELECT path FROM {table} WHERE path=? OR rel_path=? LIMIT 1",
+                (raw, raw),
+            ).fetchone()
+            if row and row["path"]:
+                actual = row["path"]
+                break
+    if not actual:
+        raise HTTPException(404, "该路径不在媒体库中")
+    folder = Path(actual).parent
+    if not folder.is_dir():
+        raise HTTPException(400, "目录不存在")
+    try:
+        import system_open
+        system_open.open_in_file_manager(folder, roots)
+    except Exception as exc:  # noqa: BLE001 系统差异统一转成可读错误
+        raise HTTPException(500, f"打开目录失败：{exc}")
+    return {"ok": True, "path": str(folder)}
+
+
+@app.post("/api/media/open-path")
+def media_open_path(body: OpenPathIn):
+    """按详情里的文件路径打开其所在目录。"""
+    with connect() as conn:
+        roots = [r["path"] for r in conn.execute("SELECT path FROM sources").fetchall()]
+    return _open_registered_file_folder(body.path, roots)
+
+
+@app.post("/api/media/{media_id}/open-file-folder")
+def media_open_file_folder(media_id: int):
+    """打开该条目第一个视频文件所在目录（与详情路径点击行为一致）。"""
+    with connect() as conn:
+        title = conn.execute(
+            "SELECT media_type FROM media_titles WHERE id=?", (media_id,)
+        ).fetchone()
+        if not title:
+            raise HTTPException(404, "影视条目不存在")
+        table = "movie_files" if title["media_type"] == "movie" else "tv_episodes"
+        frow = conn.execute(
+            f"SELECT path FROM {table} WHERE title_id=? ORDER BY id LIMIT 1",
+            (media_id,),
+        ).fetchone()
+        roots = [r["path"] for r in conn.execute("SELECT path FROM sources").fetchall()]
+    if not frow or not frow["path"]:
+        raise HTTPException(400, "该条目没有可用的文件路径")
+    return _open_registered_file_folder(frow["path"], roots)
+
+
+@app.post("/api/media/refresh-batch")
+def media_refresh_batch(body: MediaRefreshBatchIn):
+    """批量刷新选中的影视条目：一个后台任务内逐条更新目录与技术信息。"""
+    import media_actions
+
+    ids = list(dict.fromkeys(int(i) for i in body.ids if int(i) > 0))
+    if not ids:
+        raise HTTPException(400, "请至少选择一个影视条目")
+    if len(ids) > 200:
+        raise HTTPException(400, "单次最多更新 200 个条目")
+
+    def worker(report, cancelled):
+        errors = []
+        for index, media_id in enumerate(ids, 1):
+            if cancelled and cancelled():
+                break
+            try:
+                media_actions.refresh_title(media_id, None, cancelled)
+            except Exception as exc:  # noqa: BLE001 单条失败不影响其余条目
+                errors.append(f"条目 {media_id}：{exc}")
+            report(done=index, message=f"已更新 {index}/{len(ids)} 个条目")
+        message = f"已更新 {len(ids)} 个条目"
+        if errors:
+            message += f"，{len(errors)} 个失败"
+        return {"message": message, "done": len(ids), "errors": errors, "result": ids}
+
+    return {"task_id": manager.run("media_refresh", worker, total=len(ids))}
 
 
 @app.post("/api/media/{media_id}/refresh")
@@ -1479,6 +2065,11 @@ def media_delete_files(media_id: int, body: MediaDeleteIn):
     import media_actions
     if body.confirm != "删除":
         raise HTTPException(400, "请输入「删除」确认")
+    with connect() as conn:
+        locked = conn.execute(
+            "SELECT locked FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    if locked and locked["locked"] and not body.force:
+        raise HTTPException(400, "该条目已锁定，删除前需先解锁或显式 force=true")
     task_id = manager.run(
         "delete",
         lambda report, cancelled: media_actions.delete_title_media(
@@ -1945,6 +2536,15 @@ def emby_refresh():
         raise HTTPException(400, str(exc))
 
 
+@app.post("/api/emby/refresh-item")
+def emby_refresh_item(media_id: int):
+    """按路径映射刷新 Emby 中的单个电影/节目，不触发整库重扫。"""
+    try:
+        return emby.refresh_item(media_id)
+    except emby.EmbyError as exc:
+        raise HTTPException(400, str(exc))
+
+
 @app.post("/api/playlists/{playlist_id}/sync")
 def playlists_sync(playlist_id: int):
     result = playlists.get_playlist(playlist_id)
@@ -2031,6 +2631,55 @@ def stats():
     return result
 
 
+@app.get("/api/library/health")
+def library_health(media_type: str = "movie"):
+    """顶部统计卡聚合：单次 SQL 出全部维度，缺失维度补 0（不报错）。"""
+    if media_type == "music":
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT "
+                "COUNT(*) AS total, "
+                "COUNT(DISTINCT album) AS albums, "
+                "COUNT(DISTINCT artist) AS artists, "
+                "SUM(CASE WHEN scraped=1 THEN 1 ELSE 0 END) AS scraped, "
+                "SUM(CASE WHEN lyrics IS NULL OR TRIM(lyrics)='' THEN 1 ELSE 0 END) AS no_lyrics, "
+                "SUM(CASE WHEN has_cover=0 THEN 1 ELSE 0 END) AS no_cover "
+                "FROM tracks"
+            ).fetchone()
+        return row_to_dict(row)
+    if media_type == "tv":
+        with connect() as conn:
+            row = conn.execute(
+                "SELECT "
+                "COUNT(*) AS total, "
+                "SUM(CASE WHEN scraped=1 THEN 1 ELSE 0 END) AS scraped, "
+                "SUM(CASE WHEN locked=1 THEN 1 ELSE 0 END) AS locked, "
+                "SUM(CASE WHEN poster_path IS NULL OR TRIM(poster_path)='' THEN 1 ELSE 0 END) AS no_poster, "
+                "SUM(CASE WHEN status IS NOT NULL AND TRIM(status)!='' "
+                "AND UPPER(status) NOT IN ('ENDED','CANCELED','CANCELED/ENDED') "
+                "THEN 1 ELSE 0 END) AS ongoing "
+                "FROM media_titles WHERE media_type='tv'"
+            ).fetchone()
+        return row_to_dict(row)
+    # movie（以及未知类型的兜底）
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT "
+            "COUNT(*) AS total, "
+            "SUM(CASE WHEN scraped=1 THEN 1 ELSE 0 END) AS scraped, "
+            "SUM(CASE WHEN locked=1 THEN 1 ELSE 0 END) AS locked, "
+            "SUM(CASE WHEN poster_path IS NULL OR TRIM(poster_path)='' THEN 1 ELSE 0 END) AS no_poster, "
+            # 系列数：只统计真的挂了成员电影的系列，避免空壳系列出现在统计卡
+            "(SELECT COUNT(*) FROM movie_franchises f WHERE EXISTS ("
+            "SELECT 1 FROM media_titles m WHERE m.franchise_id=f.id "
+            "AND m.media_type IN ('movie','movie_series'))) AS series_count, "
+            "(SELECT COUNT(*) FROM media_titles m WHERE m.franchise_id IS NOT NULL "
+            "AND m.media_type IN ('movie','movie_series')) AS series_movie_count "
+            "FROM media_titles WHERE media_type='movie'"
+        ).fetchone()
+    return row_to_dict(row)
+
+
 @app.get("/api/media/{media_id}/trailers")
 def media_trailers(media_id: int):
     """Fetch trailers live from the configured provider using the stored ID."""
@@ -2056,31 +2705,302 @@ def media_trailers(media_id: int):
         return {"trailers": []}
 
 
+class ThemeScrapeIn(BaseModel):
+    force: bool = True
+
+
+class ThemesBatchIn(BaseModel):
+    media_type: str = "tv"
+    only_missing: bool = True
+    limit: int = 0
+
+
+class ThemeAudioIn(BaseModel):
+    force: bool = False
+    max_songs: int = 1
+
+
+class ThemesAudioBatchIn(BaseModel):
+    media_type: str = "tv"
+    only_missing: bool = True
+    limit: int = 0
+    force: bool = False
+
+
+@app.get("/api/media/{media_id}/themes")
+def media_themes(media_id: int):
+    import video_themes
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "影视条目不存在")
+    items = video_themes.load_themes(media_id)
+    source = items[0]["source"] if items else ""
+    updated_at = items[0]["updated_at"] if items else ""
+    audio_count = sum(1 for it in items if (it.get("local_path") or "").strip())
+    return {"items": items, "source": source, "updated_at": updated_at,
+            "audio_count": audio_count}
+
+
+@app.post("/api/media/{media_id}/themes/scrape")
+def scrape_media_themes(media_id: int, body: ThemeScrapeIn):
+    import video_themes
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "影视条目不存在")
+    media = row_to_dict(row)
+    settings = get_settings()
+    result = video_themes.fetch_themes(media, settings, force=body.force)
+    if result.get("matched"):
+        video_themes.store_themes(
+            media_id, result.get("items") or [],
+            result.get("source") or "", result.get("external_id") or "",
+        )
+    items = video_themes.load_themes(media_id)
+    source = items[0]["source"] if items else ""
+    updated_at = items[0]["updated_at"] if items else ""
+    return {**result, "items": items, "source": source, "updated_at": updated_at}
+
+
+@app.post("/api/themes/scrape")
+def scrape_themes_batch(body: ThemesBatchIn):
+    import video_themes
+    settings = get_settings()
+    with connect() as conn:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM media_titles WHERE media_type=? ORDER BY id", (body.media_type,)
+        ).fetchall()]
+    total = len(ids)
+
+    def worker(report, cancelled):
+        done = failed = skipped = 0
+        for title_id in ids:
+            if cancelled and cancelled():
+                break
+            if body.limit and done >= body.limit:
+                break
+            with connect() as conn:
+                row = conn.execute("SELECT * FROM media_titles WHERE id=?", (title_id,)).fetchone()
+            if not row:
+                continue
+            media = row_to_dict(row)
+            if body.only_missing:
+                with connect() as conn:
+                    has = conn.execute(
+                        "SELECT id FROM media_themes WHERE title_id=? LIMIT 1", (title_id,)
+                    ).fetchone()
+                if has:
+                    skipped += 1
+                    done += 1
+                    report(done=done, total=total,
+                           message=f"跳过已有主题曲 {done}/{total}：{media.get('title', '')}")
+                    continue
+            try:
+                fetched = video_themes.fetch_themes(media, settings)
+                if fetched.get("matched"):
+                    video_themes.store_themes(
+                        title_id, fetched.get("items") or [],
+                        fetched.get("source") or "", fetched.get("external_id") or "",
+                    )
+                else:
+                    failed += 1
+            except Exception:  # noqa: BLE001 单条失败不中断批量
+                failed += 1
+            done += 1
+            report(done=done, total=total,
+                   message=f"主题曲 {done}/{total}：{media.get('title', '')}")
+        msg = f"主题曲刮削完成 {done}/{total}"
+        if skipped:
+            msg += f"，跳过 {skipped} 条已有主题曲"
+        if failed:
+            msg += f"，{failed} 条失败"
+        return {"done": done, "message": msg, "errors": [f"{failed} 条失败"] if failed else []}
+
+    return {"task_id": manager.run("themes_scrape", worker, total=total)}
+
+
+@app.post("/api/media/{media_id}/themes/audio")
+def download_media_theme_audio(media_id: int, body: ThemeAudioIn):
+    """从 TelevisionTunes 下载 Emby 可播放的主题曲（theme.mp3 / theme-music/）。"""
+    import video_theme_audio
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "影视条目不存在")
+    result = video_theme_audio.download_theme_audio(
+        media_id, get_settings(), force=body.force, max_songs=body.max_songs,
+    )
+    result["status"] = video_theme_audio.load_audio_status(media_id)
+    return result
+
+
+@app.get("/api/media/{media_id}/theme-audio/{theme_id}")
+def play_theme_audio(media_id: int, theme_id: int):
+    """按 media_themes.local_path 返回音频文件；路径必须落在媒体目录内。"""
+    from path_guard import within
+    import video_artwork
+    with connect() as conn:
+        theme = conn.execute(
+            "SELECT * FROM media_themes WHERE id=? AND title_id=?", (theme_id, media_id)
+        ).fetchone()
+        media = conn.execute(
+            "SELECT media_type FROM media_titles WHERE id=?", (media_id,)
+        ).fetchone()
+    if not theme or not media:
+        raise HTTPException(404, "主题曲不存在")
+    local_path = (theme["local_path"] or "").strip()
+    if not local_path:
+        raise HTTPException(404, "该主题曲尚未下载音频")
+    path = Path(local_path)
+    if not path.is_file():
+        raise HTTPException(404, "音频文件不存在，请重新下载")
+    root, _sample = video_artwork._media_root(media["media_type"] or "tv", media_id)
+    if not root or not within(path, root):
+        raise HTTPException(403, "音频路径不在媒体目录内")
+    return FileResponse(path, media_type="audio/mpeg", filename=path.name)
+
+
+@app.post("/api/themes/audio")
+def batch_theme_audio(body: ThemesAudioBatchIn):
+    """批量下载缺失的主题曲音频（后台任务，风格与主题曲批量刮削一致）。"""
+    import video_theme_audio
+    settings = get_settings()
+    with connect() as conn:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM media_titles WHERE media_type=? ORDER BY id", (body.media_type,)
+        ).fetchall()]
+    total = len(ids)
+
+    def worker(report, cancelled):
+        done = downloaded = skipped = failed = 0
+        for title_id in ids:
+            if cancelled and cancelled():
+                break
+            if body.limit and done >= body.limit:
+                break
+            with connect() as conn:
+                row = conn.execute(
+                    "SELECT id, title FROM media_titles WHERE id=?", (title_id,)
+                ).fetchone()
+            if not row:
+                continue
+            title = row["title"] or ""
+            if body.only_missing:
+                with connect() as conn:
+                    rows = conn.execute(
+                        "SELECT local_path FROM media_themes WHERE title_id=?", (title_id,)
+                    ).fetchall()
+                has_audio = any(
+                    (r["local_path"] or "") and Path(r["local_path"]).is_file() for r in rows
+                )
+                if has_audio:
+                    skipped += 1
+                    done += 1
+                    report(done=done, total=total,
+                           message=f"跳过已有音频 {done}/{total}：{title}")
+                    continue
+            try:
+                res = video_theme_audio.download_theme_audio(
+                    title_id, settings, force=body.force, max_songs=1,
+                )
+                downloaded += int(res.get("downloaded") or 0)
+                skipped += int(res.get("skipped") or 0)
+                if not res.get("downloaded"):
+                    failed += 1
+            except Exception:  # noqa: BLE001 单条失败不中断批量
+                failed += 1
+            done += 1
+            report(done=done, total=total,
+                   message=f"主题曲音频 {done}/{total}：{title}")
+        msg = f"主题曲音频完成 {done}/{total}，下载 {downloaded} 首"
+        if skipped:
+            msg += f"，跳过 {skipped} 条"
+        if failed:
+            msg += f"，{failed} 条失败"
+        return {"done": done, "message": msg, "errors": [f"{failed} 条失败"] if failed else []}
+
+    return {"task_id": manager.run("themes_audio", worker, total=total)}
+
+
 class NamingApplyIn(BaseModel):
     paths: list[str] = []  # 空 = 全部；否则只处理这些当前路径
 
 
 @app.get("/api/naming/batch")
 def media_naming_batch(media_type: str = ""):
-    """一次算出所有条目的命名合规状态，避免列表逐条请求拖慢切换栏目。
+    """返回所有已刮削条目的命名合规状态（true=合规）。
 
-    返回 ``{"status": {id: bool}}``，true=合规。只处理已刮削条目。
+    命名规划需要遍历媒体目录，原先每次搜索都会把全库重算一遍。这里把结果
+    按「媒体/分集/季的 updated_at + 文件数 + 数据源扫描时间」做指纹缓存：
+    只有真正变化的条目才重新扫描目录，搜索时可直接命中 SQLite。
     """
     import video_naming
+
+    sql = """
+        SELECT mt.id, mt.scraped, mt.updated_at, s.last_scan_at,
+          (SELECT MAX(updated_at) FROM tv_episodes WHERE title_id=mt.id) AS ep_updated,
+          (SELECT MAX(updated_at) FROM movie_files WHERE title_id=mt.id) AS mf_updated,
+          (SELECT MAX(updated_at) FROM tv_seasons WHERE title_id=mt.id) AS ts_updated,
+          (SELECT COUNT(*) FROM tv_episodes WHERE title_id=mt.id) AS ep_count,
+          (SELECT COUNT(*) FROM movie_files WHERE title_id=mt.id) AS mf_count
+        FROM media_titles mt
+        JOIN sources s ON s.id=mt.source_id
+        WHERE mt.scraped=1
+    """
+    args = []
+    if media_type in ("movie", "tv"):
+        sql += " AND mt.media_type=?"
+        args.append(media_type)
+    sql += " ORDER BY mt.id"
+
     with connect() as conn:
-        sql = "SELECT id FROM media_titles WHERE scraped=1"
-        args = []
-        if media_type in ("movie", "tv"):
-            sql += " AND media_type=?"
-            args.append(media_type)
-        ids = [r["id"] for r in conn.execute(sql, args).fetchall()]
+        rows = conn.execute(sql, args).fetchall()
+        cached = {
+            r["media_id"]: r
+            for r in conn.execute("SELECT * FROM media_naming_cache").fetchall()
+        }
+
+    naming_settings = get_settings()
+    naming_token = "|".join(str(naming_settings.get(k) or "") for k in (
+        "video_folder_provider_id", "normalize_subtitle_names",
+    ))
+
+    def fingerprint(row):
+        return "|".join(str(row[k] or "") for k in (
+            "scraped", "updated_at", "last_scan_at", "ep_updated",
+            "mf_updated", "ts_updated", "ep_count", "mf_count",
+        )) + "|" + naming_token
+
     status = {}
-    for mid in ids:
+    fresh = []
+    for row in rows:
+        mid = row["id"]
+        fp = fingerprint(row)
+        hit = cached.get(mid)
+        if hit and hit["fingerprint"] == fp:
+            status[str(mid)] = bool(hit["ok"])
+            continue
         try:
-            status[str(mid)] = bool(video_naming.check_media(mid)["ok"])
+            result = video_naming.check_media(mid)
+            ok = bool(result["ok"])
+            counts = result.get("counts") or {}
         except Exception:  # noqa: BLE001 单条失败按合规处理，不误标黄色
-            status[str(mid)] = True
-    return {"status": status}
+            ok = True
+            counts = {}
+        status[str(mid)] = ok
+        fresh.append((mid, fp, int(ok), json.dumps(counts, ensure_ascii=False), now()))
+
+    if fresh:
+        with connect() as conn:
+            conn.executemany(
+                "INSERT INTO media_naming_cache(media_id,fingerprint,ok,counts,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(media_id) DO UPDATE SET "
+                "fingerprint=excluded.fingerprint, ok=excluded.ok, "
+                "counts=excluded.counts, updated_at=excluded.updated_at",
+                fresh,
+            )
+    return {"status": status, "cached": len(rows) - len(fresh), "recomputed": len(fresh)}
 
 
 @app.get("/api/media/{media_id}/naming")
@@ -2182,19 +3102,22 @@ def ingest_items():
 
 
 @app.post("/api/ingest/scan")
-def ingest_scan():
+def ingest_scan(body: dict = {}):
     import ingest
 
     def worker(report, cancelled):
-        result = ingest.scan_intake(report, cancelled)
-        # 扫描后立即把音乐/节目自动入队刮削：刮到的迁移入库并从待整理移除，
-        # 刮不到的保留在清单里等人工处理。与扫描同属一个任务，进度连续展示。
-        auto = ingest.auto_scrape_intake(report, cancelled)
-        message = result["message"] + "；" + auto["message"]
+        result = ingest.scan_intake(
+            report, cancelled,
+            depth=int(body.get("depth") or 2),
+            max_items=int(body.get("max_items") or 0),
+        )
+        # 任务 4：扫描只做结构遍历，不再自动串刮削；由前端提示可自动入库数量，
+        # 用户点「自动初步整理」时再调 auto-organize。
         if report:
             report(done=result.get("total") or 0, total=result.get("total") or 0,
-                   message=message)
-        return {"errors": [], "message": message}
+                   message=result["message"])
+        return {"errors": [], "message": result["message"],
+                "auto_count": result.get("auto_count") or 0}
 
     return {"task_id": manager.run("ingest_scan", worker)}
 
@@ -2261,6 +3184,39 @@ def ingest_prepare_scrape(item_id: int):
 def ingest_skip(body: IngestIdsIn):
     import ingest
     return ingest.skip_items(body.ids)
+
+
+@app.post("/api/ingest/items/{item_id}/kind")
+def ingest_set_kind(item_id: int, body: dict):
+    """人工标记条目类型：movie | movie_series | tv | mixed | music。"""
+    import ingest
+    try:
+        return ingest.set_item_kind(item_id, body.get("kind") or "")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/ingest/reclassify")
+def ingest_reclassify(body: dict):
+    """重算 media_kind（只重算 user_kind='' 的条目），返回变化清单。"""
+    import ingest
+    ids = body.get("ids") or []
+    only_auto = bool(body.get("only_auto", True))
+    return ingest.reclassify([int(i) for i in ids if i is not None], only_auto=only_auto)
+
+
+@app.post("/api/ingest/auto-organize")
+def ingest_auto_organize(body: dict):
+    """自动初步整理：音乐全自动入库，视频生成方案（dry_run 只预览）。"""
+    import ingest
+
+    def worker(report, cancelled):
+        return ingest.auto_organize(
+            [int(i) for i in (body.get("ids") or []) if i is not None],
+            dry_run=bool(body.get("dry_run")),
+            report=report, cancelled=cancelled)
+
+    return {"task_id": manager.run("ingest_auto_organize", worker)}
 
 
 # ---------------------------------------------------------------- 整理 v2

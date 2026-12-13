@@ -3,7 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from config import AUDIO_EXTENSIONS, COVER_DIR
+from config import AUDIO_EXTENSIONS, COVER_DIR, is_junk_file_name
 from db import connect, now
 from metadata import field_snapshot, read_metadata
 
@@ -41,6 +41,8 @@ def scan_source(source_id, root, report=None, cancelled=None):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         for filename in filenames:
+            if is_junk_file_name(filename):
+                continue
             if Path(filename).suffix.lower() in AUDIO_EXTENSIONS:
                 files.append(Path(dirpath) / filename)
     total = len(files)

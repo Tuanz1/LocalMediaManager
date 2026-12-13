@@ -157,6 +157,46 @@ def quality_label(item):
     return " · ".join(parts) or "暂无技术信息"
 
 
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+              "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_number(text):
+    text = str(text or "").strip()
+    if text.isdigit():
+        return int(text)
+    if text == "十":
+        return 10
+    if text.startswith("十"):
+        return 10 + _CN_DIGITS.get(text[1:], 0)
+    if "十" in text:
+        left, right = text.split("十", 1)
+        return _CN_DIGITS.get(left, 1) * 10 + _CN_DIGITS.get(right, 0)
+    return _CN_DIGITS.get(text, 0)
+
+
+def _path_season_markers(rows):
+    """从文件路径的目录名里提取季标记，用来拆开「第一季 SP / 第二季 SP」这类误报。
+
+    只看目录名中的「第X季 / Season NN / SNN」，不扫文件名里的 ``[S1-S3 Fin]``
+    这类合集标签，否则所有季都会拿到同一组标记。
+    """
+    markers = set()
+    for row in rows or []:
+        path = str(row.get("path") or "")
+        for part in Path(path).parts[:-1]:
+            match = re.search(r"第([一二三四五六七八九十\d]+)季", part)
+            if match:
+                number = _cn_number(match.group(1))
+                if number:
+                    markers.add(number)
+                continue
+            match = re.fullmatch(r"(?:season\s*|s)\s*0*(\d{1,2})", part, re.I)
+            if match:
+                markers.add(int(match.group(1)))
+    return markers
+
+
 class _DSU:
     def __init__(self, ids):
         self.parent = {i: i for i in ids}
@@ -222,11 +262,18 @@ def detect(media_type=None):
         # 节目：同名但季集完全不相交时拆开，防止把「第一季」「第二季」当成重复。
         if kind == "tv":
             ep_sets = {tid: episode_keys(tid) for tid in ids}
+            season_marks = {tid: _path_season_markers(files.get(tid, [])) for tid in ids}
             if any(ep_sets.values()):
                 sub = _DSU(ids)
                 for i, left in enumerate(ids):
                     for right in ids[i + 1:]:
-                        if ep_sets[left] & ep_sets[right] or not ep_sets[left] or not ep_sets[right]:
+                        # 第一季 SP 与第二季 SP 虽然都是 S00E01，但目录季标记不同，
+                        # 不能当作同一集重复；缺失标记时才退回按集号判断。
+                        lmark, rmark = season_marks[left], season_marks[right]
+                        season_ok = (not lmark or not rmark or bool(lmark & rmark))
+                        episode_ok = (ep_sets[left] & ep_sets[right]
+                                      or not ep_sets[left] or not ep_sets[right])
+                        if episode_ok and season_ok:
                             sub.union(left, right)
                 parts = defaultdict(list)
                 for tid in ids:
@@ -240,23 +287,38 @@ def detect(media_type=None):
     result = []
     for kind, members in groups:
         items = [_summarize(by_id[tid], files.get(tid, [])) for tid in members]
-        exact = _shared_external_id([by_id[tid] for tid in members]) or _content_identical(
-            [files.get(tid, []) for tid in members]
-        )
+        file_sets = [files.get(tid, []) for tid in members]
+        shared_id = _shared_external_id([by_id[tid] for tid in members])
+        same_bytes = _content_identical(file_sets)
+        same_metadata = _metadata_identical(file_sets)
+        exact = shared_id or same_bytes
         confidence = "exact" if exact else "likely"
+        evidence = []
+        if shared_id:
+            evidence.append("外部 ID 一致")
+        if same_bytes:
+            evidence.append("采样哈希一致")
+        if same_metadata:
+            evidence.append("体积/时长一致")
+        match_strength = "strong" if exact else ("medium" if same_metadata else "weak")
+        # 已锁定条目 keep 优先：排在最前，只提示、不进待删集合。
         items.sort(key=lambda x: (
-            quality_score(x), int(x.get("episode_count") or x.get("file_count") or 0),
+            int(x.get("locked") or 0), quality_score(x),
+            int(x.get("episode_count") or x.get("file_count") or 0),
             int(x.get("total_size") or 0), -int(x["id"]),
         ), reverse=True)
         for index, item in enumerate(items):
-            item["recommended"] = index == 0
+            item["recommended"] = index == 0 or bool(item.get("locked"))
         key = f"{kind}:{':'.join(str(i) for i in sorted(members))}"
+        keep_id = next((i["id"] for i in items if i.get("locked")), items[0]["id"])
         result.append({
             "key": key,
             "media_type": kind,
             "confidence": confidence,
+            "match_strength": match_strength,
+            "evidence": evidence,
             "count": len(items),
-            "keep_id": items[0]["id"],
+            "keep_id": keep_id,
             "items": items,
         })
     result.sort(key=lambda g: (-int(g["confidence"] == "exact"), -g["count"], g["key"]))
@@ -307,6 +369,7 @@ def _summarize(title, rows):
         "total_size": size,
         "has_nfo": any(int(r.get("has_nfo") or 0) for r in videos),
         "has_subtitle": any(int(r.get("has_subtitle") or 0) for r in videos),
+        "locked": int(title.get("locked") or 0),
         **best,
     }
     item["quality_score"] = quality_score(item)
@@ -336,6 +399,37 @@ def _content_identical(file_sets):
                     if a.exists() and b.exists() and a.stat().st_size == b.stat().st_size:
                         if _same_file_content(a, b):
                             return True
+    return False
+
+
+def _video_metadata_match(left, right):
+    """二级校验：体积接近 + 时长接近 + 技术规格一致，降低同名误判。
+
+    只使用扫描时已经入库的字段，不额外读视频文件，适合全库范围使用。
+    """
+    sa, sb = int(left.get("size") or 0), int(right.get("size") or 0)
+    if not sa or not sb:
+        return False
+    if abs(sa - sb) / max(sa, sb) > 0.02:  # 同片不同压制通常体积差很多
+        return False
+    da, db = float(left.get("duration") or 0), float(right.get("duration") or 0)
+    if da and db and abs(da - db) > 2:
+        return False
+    for key in ("resolution", "codec", "audio_codec"):
+        a, b = str(left.get(key) or "").lower(), str(right.get(key) or "").lower()
+        if a and b and a != b:
+            return False
+    return True
+
+
+def _metadata_identical(file_sets):
+    """任两条目的视频在体积/时长/规格上高度一致 → 中等强度证据。"""
+    for i, left in enumerate(file_sets):
+        for right in file_sets[i + 1:]:
+            for a in left[:12]:
+                for b in right[:12]:
+                    if _video_metadata_match(a, b):
+                        return True
     return False
 
 
@@ -455,6 +549,7 @@ def delete_titles(title_ids, task_id=None, report=None, cancelled=None):
                 conn.execute("DELETE FROM tv_seasons WHERE title_id=?", (title_id,))
             conn.execute("DELETE FROM media_credits WHERE owner_type='title' AND owner_id=?", (title_id,))
             conn.execute("DELETE FROM media_images WHERE owner_type='title' AND owner_id=?", (title_id,))
+            conn.execute("DELETE FROM media_themes WHERE title_id=?", (title_id,))
             conn.execute("DELETE FROM media_titles WHERE id=?", (title_id,))
         done += 1
         if report:

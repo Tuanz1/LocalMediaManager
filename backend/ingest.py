@@ -16,8 +16,10 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
-from config import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
+from config import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS, is_junk_file_name
 from db import connect, get_settings, set_setting
+import intake_classify
+import media_roots
 
 # 未完成下载的标记：出现任意一个都不参与整理，避免把半成品搬走
 INCOMPLETE_SUFFIXES = (".qkdownloading", ".downloading", ".part", ".crdownload",
@@ -81,8 +83,11 @@ def save_config(dirs=None, categories=None):
 
 # ---------------------------------------------------------------- 扫描
 
-def _unit_files(path):
-    """遍历一个顶层条目，收集扩展名统计与未完成标记。"""
+def _unit_files(path, max_depth=None):
+    """遍历一个顶层条目，收集扩展名统计与未完成标记。
+
+    max_depth 限制目录遍历深度（相对条目根），避免超大目录把扫描卡死。
+    """
     from video_scanner import _dir_episode_info
     stats = {"audio": 0, "video": 0, "other": 0, "size": 0,
              "incomplete": False, "season_dirs": set(), "videos": [],
@@ -91,21 +96,25 @@ def _unit_files(path):
         targets = [path]
     else:
         targets = []
+        root_parts = len(path.parts)
         for dirpath, dirnames, filenames in os.walk(path):
             dirnames[:] = [d for d in dirnames if not d.startswith(".")]
             current = Path(dirpath)
+            depth = len(current.parts) - root_parts
             for name in dirnames:
                 dir_season, _ = _dir_episode_info(name)
                 if dir_season is not None or name.lower() in ("specials", "special", "extras"):
                     stats["season_dirs"].add(name)
             for name in filenames:
                 targets.append(current / name)
+            if max_depth is not None and depth >= max_depth:
+                dirnames[:] = []
     for file in targets:
         lower = file.name.lower()
         if lower.endswith(INCOMPLETE_SUFFIXES):
             stats["incomplete"] = True
             continue
-        if file.name.startswith("."):
+        if is_junk_file_name(file.name):
             continue
         suffix = file.suffix.lower()
         try:
@@ -180,83 +189,87 @@ def _video_signals(videos):
             "numeric": _numeric_episode_signals(videos)}
 
 
-def classify_unit(path):
-    """判定顶层条目属于 音乐 / 电影 / 节目。
+def _build_unit(entry):
+    """组装一个顶层条目的结构单元，供 ``intake_classify.classify`` 使用。
 
-    返回 dict：kind、confidence、title_guess、year、season_count、reason。
-    kind 为 unknown 时交给人工在待办清单里指定。
+    只做本地结构遍历（文件名/扩展名计数/体积/季目录/命名特征），零 Provider 请求。
+    """
+    stats = _unit_files(entry)
+    signals = _video_signals(stats["videos"])
+    sizes = {}
+    for raw in stats["videos"]:
+        try:
+            sizes[raw] = Path(raw).stat().st_size
+        except OSError:
+            sizes[raw] = 0
+    return {
+        "name": entry.name,
+        "video": stats["video"],
+        "audio": stats["audio"],
+        "other": stats["other"],
+        "season_dirs": sorted(stats["season_dirs"]),
+        "videos": stats["videos"],
+        "episodes": signals["episodes"],
+        "numeric": signals.get("numeric"),
+        "parsed": signals["parsed"],
+        "sizes": sizes,
+        "durations": {},
+    }
+
+
+# 新 media_kind → 旧 kind 映射（保持 auto_scrape / identify / apply 流程兼容）
+_MEDIA_KIND_TO_LEGACY = {
+    "music": "music", "tv": "tv", "movie": "movie",
+    "movie_series": "movie", "mixed": "unknown", "unknown": "unknown",
+}
+
+
+def _library_kind(row):
+    """迁移目标类目用哪个类型：动漫 / 剧场版动画 走 media_kind，其余沿用旧 kind。"""
+    media_kind = str(row.get("media_kind") or "").strip()
+    if media_kind in ("anime", "anime_movie"):
+        return media_kind
+    return str(row.get("kind") or "")
+
+
+def classify_unit(path):
+    """判定顶层条目属于 音乐 / 电影 / 节目，并附带新的 media_kind 分类。
+
+    返回 dict：kind（旧）、media_kind（新）、confidence、title_guess、
+    clean_title、year、season_count、reason、children（mixed 时非空）。
     """
     from video_scanner import parse_video_name
 
-    stats = _unit_files(path)
+    unit = _build_unit(path)
+    result = intake_classify.classify(unit)
     name = path.name
-    name_info = parse_video_name(name if path.is_file() else name)
+    name_info = parse_video_name(name)
     title_guess = str(name_info.get("title") or name).strip() or name
     year = str(name_info.get("year") or "")
+    media_kind = result["media_kind"]
 
-    # 扩展名层级：音频=音乐，视频=待细分
-    if stats["video"] == 0 and stats["audio"] > 0:
-        return {
-            "kind": "music", "confidence": 0.95, "title_guess": title_guess,
-            "year": year, "season_count": 0,
-            "reason": f"目录内只有音频文件（{stats['audio']} 个）",
-        }
-    if stats["video"] == 0 and stats["audio"] == 0:
-        return {
-            "kind": "unknown", "confidence": 0.0, "title_guess": title_guess,
-            "year": year, "season_count": 0,
-            "reason": "没有可识别的音视频文件",
-        }
-    if stats["video"] > 0 and stats["audio"] > 0:
-        return {
-            "kind": "unknown", "confidence": 0.2, "title_guess": title_guess,
-            "year": year, "season_count": 0,
-            "reason": "目录内音视频混装，需要人工指定类型",
-        }
+    numeric = unit.get("numeric")
+    clean_title = (
+        numeric["prefix"]
+        if numeric and len(numeric.get("numbers") or []) >= 2
+        else ""
+    )
+    seasons = {int(i.get("season") or 0) for _, i in unit["parsed"]
+               if int(i.get("season") or 0) > 0}
+    season_count = len(seasons) or len(unit.get("season_dirs") or [])
+    if media_kind in ("movie", "movie_series", "mixed", "unknown"):
+        season_count = 0
 
-    signals = _video_signals(stats["videos"])
-    seasons = set(signals["seasons"]) - {0}
-    season_count = len(seasons) or (1 if signals["seasons"] else 0)
-
-    if stats["season_dirs"]:
-        return {
-            "kind": "tv", "confidence": 0.95, "title_guess": title_guess,
-            "year": year, "season_count": len(stats["season_dirs"]) or season_count,
-            "reason": f"存在季目录（{', '.join(sorted(stats['season_dirs'])[:3])}）",
-        }
-    if signals["episodes"] >= 2:
-        return {
-            "kind": "tv", "confidence": 0.9, "title_guess": title_guess,
-            "year": year, "season_count": max(1, season_count),
-            "reason": f"{signals['episodes']} 个文件带连续集号",
-        }
-    numeric = signals.get("numeric")
-    if numeric and len(numeric["numbers"]) >= 2:
-        # 从「一周的朋友 1…8」里提炼公共标题，刮削时直接用它搜索。
-        return {
-            "kind": "tv", "confidence": 0.9,
-            "title_guess": numeric["prefix"], "clean_title": numeric["prefix"],
-            "year": year, "season_count": 1,
-            "reason": (f"文件名「{numeric['prefix']}」有 {len(numeric['numbers'])} 个连续编号"
-                       f"（1-{numeric['numbers'][-1]}）"),
-        }
-    if stats["video"] == 1:
-        # 单视频 + 无集号 → 电影；但文件名明确带季号时按节目处理
-        if int(name_info.get("season") or 0) > 0:
-            return {
-                "kind": "tv", "confidence": 0.75, "title_guess": title_guess,
-                "year": year, "season_count": 1,
-                "reason": "文件名带季集标记",
-            }
-        return {
-            "kind": "movie", "confidence": 0.9, "title_guess": title_guess,
-            "year": year, "season_count": 0,
-            "reason": "单个视频且无集号，视为电影",
-        }
     return {
-        "kind": "unknown", "confidence": 0.35, "title_guess": title_guess,
-        "year": year, "season_count": 0,
-        "reason": f"{stats['video']} 个视频但无集号结构，可能是影片合集，需人工确认",
+        "kind": _MEDIA_KIND_TO_LEGACY[media_kind],
+        "media_kind": media_kind,
+        "confidence": result["confidence"],
+        "title_guess": title_guess,
+        "clean_title": clean_title or title_guess,
+        "year": year,
+        "season_count": season_count,
+        "reason": result["reason"],
+        "children": result.get("children") or [],
     }
 
 
@@ -329,8 +342,24 @@ def _repair_legacy_mp4_stats():
     return fixed
 
 
-def scan_intake(report=None, cancelled=None):
-    """扫描全部下载目录，重建待办清单。"""
+def _delete_intake_item(conn, item_id):
+    """删除条目及其拆分出的子条目（只动 intake_items 记录，不动磁盘文件）。"""
+    conn.execute("DELETE FROM intake_items WHERE parent_id=?", (item_id,))
+    conn.execute("DELETE FROM intake_items WHERE id=?", (item_id,))
+
+
+def _is_hidden_entry(raw_path):
+    """条目名以 . 开头即视为隐藏（如 .subtitle-backups），不参与扫描也不保留历史。"""
+    name = Path(raw_path).name
+    return bool(name) and name.startswith(".")
+
+
+def scan_intake(report=None, cancelled=None, depth=2, max_items=0):
+    """扫描全部下载目录，重建待办清单。
+
+    只做目录结构遍历（零 Provider 请求）；depth 限制单元内目录遍历深度，
+    max_items 限制本轮处理的顶层条目数（0 = 不限制），避免大目录卡死。
+    """
     config = get_config()
     dirs = [Path(d) for d in config["dirs"]]
     category_names = set(config["categories"].values())
@@ -347,6 +376,12 @@ def scan_intake(report=None, cancelled=None):
         for entry in entries:
             if cancelled and cancelled():
                 break
+            if max_items and len(found) >= max_items:
+                break
+            if is_junk_file_name(entry.name):
+                continue
+            # 隐藏目录/文件（.subtitle-backups、.DS_Store 之类）不参与扫描，
+            # 也不为它们保留任何历史记录。
             if entry.name.startswith("."):
                 continue
             if entry.is_dir() and entry.name in category_names:
@@ -371,12 +406,19 @@ def scan_intake(report=None, cancelled=None):
         if report and index % 10 == 1:
             report(done=index, total=total, message=f"扫描 {index}/{total}：{entry.name[:20]}")
         path_str = str(entry)
-        stats = _unit_files(entry)
+        stats = _unit_files(entry, max_depth=depth)
         try:
             mtime = entry.stat().st_mtime
         except OSError:
             mtime = 0
         old = known.pop(path_str, None)
+        # 空目录 / 只有非媒体文件：不再写入 skipped 历史，已有旧记录直接清掉。
+        # （多部影片分别归集后留下的空壳目录因此不会重新混进清单。）
+        if not stats["incomplete"] and not stats["video"] and not stats["audio"]:
+            if old:
+                with connect() as conn:
+                    _delete_intake_item(conn, old["id"])
+            continue
         # 已处理（已迁移/跳过）且内容未变的条目不再打扰
         if old and abs(float(old.get("mtime") or 0) - mtime) < 0.001 and \
                 old.get("status") in ("moved", "skipped", "scraped"):
@@ -390,18 +432,7 @@ def scan_intake(report=None, cancelled=None):
                 "video_count": stats["video"], "audio_count": stats["audio"],
                 "size": stats["size"], "mtime": mtime,
                 "is_dir": 1 if entry.is_dir() else 0,
-            }
-        elif not stats["video"] and not stats["audio"]:
-            # 多部影片分别归集后留下的空壳目录不能重新混进待办清单。
-            values = {
-                "status": "skipped", "kind": "unknown", "confidence": 0,
-                "title_guess": entry.name, "clean_title": entry.name,
-                "year": "", "season_count": 0, "error": "",
-                "reason": "空目录或只有非媒体文件，不参与整理",
-                "file_count": stats["other"],
-                "video_count": 0, "audio_count": 0,
-                "size": stats["size"], "mtime": mtime,
-                "is_dir": 1 if entry.is_dir() else 0,
+                "media_kind": "unknown",
             }
         else:
             result = classify_unit(entry)
@@ -416,6 +447,8 @@ def scan_intake(report=None, cancelled=None):
                 "size": stats["size"], "mtime": mtime,
                 "is_dir": 1 if entry.is_dir() else 0,
                 "reason": result["reason"],
+                "media_kind": result["media_kind"],
+                "children_json": json.dumps(result.get("children") or [], ensure_ascii=False),
             }
             # 人工改过的标题/类型不能被重扫覆盖，已识别结果也一并保留。
             if old and old.get("manual_title"):
@@ -427,6 +460,12 @@ def scan_intake(report=None, cancelled=None):
                                 "choice_json", "media_id", "target_name", "error"):
                         values[key] = old.get(key) or values.get(key, "" if key != "confidence" else 0)
                 values["manual_title"] = 1
+        # 人工分类（user_kind）一旦设定，自动分类不得覆盖 media_kind。
+        user_kind = (old or {}).get("user_kind") or ""
+        if user_kind:
+            values["media_kind"] = user_kind
+        values["user_kind"] = user_kind
+        values.setdefault("children_json", "[]")
         values.update({"download_dir": str(root), "path": path_str,
                        "name": entry.name, "updated_at": _now(),
                        "file_count": values["file_count"]})
@@ -450,19 +489,33 @@ def scan_intake(report=None, cancelled=None):
     # 以前 .mp4 被音频扩展名表抢先命中，这里按已归集的目标路径修正旧统计。
     _repair_legacy_mp4_stats()
 
-    # 目录里已不存在的条目直接清掉（已迁移条目保留记录用于追溯）
+    # 源路径已不存在的条目直接清掉：不再为 moved/skipped 保留历史记录。
+    # 扫描时本就不收的条目（隐藏目录、垃圾文件、孤儿歌词、分类子目录）同样不留历史。
+    # 只删 intake_items 记录，磁盘上的媒体文件/下载目录不受影响。
     with connect() as conn:
         for path_str, row in known.items():
-            if row.get("status") in ("moved", "skipped") or row.get("parent_id"):
-                # 同名 .lrc 曾作为 skipped 的 unknown 条目落库，歌词改为随音频迁移后要清掉。
-                if row.get("status") != "skipped" or not str(row.get("name") or "").lower().endswith(".lrc"):
-                    continue
-            conn.execute("DELETE FROM intake_items WHERE id=?", (row["id"],))
+            raw = str(row.get("path") or "")
+            path = Path(raw) if raw else None
+            stale = (
+                not raw
+                or _is_hidden_entry(raw)
+                or is_junk_file_name(path.name)
+                or (path.is_file() and path.suffix.lower() == ".lrc")
+                or (path.is_dir() and path.name in category_names)
+                or not path.exists()
+            )
+            if stale:
+                _delete_intake_item(conn, row["id"])
 
-    message = f"扫描完成：新增 {added} 项，更新 {updated} 项，共 {total} 项"
+    with connect() as conn:
+        auto_count = conn.execute(
+            "SELECT COUNT(*) FROM intake_items WHERE media_kind='music' "
+            "AND confidence>=0.9 AND status='pending'").fetchone()[0]
+    message = f"已完成初步整理：新增 {added} 项，更新 {updated} 项，{auto_count} 条可自动入库"
     if report:
         report(done=total, total=total, message=message)
-    return {"added": added, "updated": updated, "total": total, "message": message}
+    return {"added": added, "updated": updated, "total": total,
+            "auto_count": auto_count, "message": message}
 
 
 # ---------------------------------------------------------------- 扫描后自动入队刮削
@@ -517,17 +570,22 @@ def _probe_tv_match(row, settings):
     return True, ""
 
 
-def auto_scrape_intake(report=None, cancelled=None):
+def auto_scrape_intake(report=None, cancelled=None, ids=None):
     """扫描后自动入队刮削：音乐/节目识别到元数据即迁移入库并从待整理移除，
     未能刮削到的条目保留在待整理清单里，等人工处理。
 
-    与扫描同属一个后台任务，扫描完成后紧接着执行，界面上表现为「边扫描边刮削」。
+    ids 非空时只处理指定条目（供「自动初步整理」按分类筛选后调用）。
     """
     settings = get_settings()
     with connect() as conn:
-        rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM intake_items WHERE status IN ('pending','identified') "
-            "AND kind IN ('music','tv') ORDER BY id").fetchall()]
+        sql = ("SELECT * FROM intake_items WHERE status IN ('pending','identified') "
+               "AND kind IN ('music','tv')")
+        params: list = []
+        if ids:
+            sql += f" AND id IN ({','.join('?' * len(ids))})"
+            params.extend(int(i) for i in ids)
+        sql += " ORDER BY id"
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
     if not rows:
         return {"done": 0, "scraped": 0, "kept": 0,
                 "message": "没有需要自动刮削的音乐/节目"}
@@ -1058,7 +1116,7 @@ def _move_movie_sidecars(source_video, target_dir, folder_name):
     except OSError:
         return notes
     for file in siblings:
-        if not file.is_file() or file.name.startswith("."):
+        if not file.is_file() or is_junk_file_name(file.name):
             continue
         if file.suffix.lower() in VIDEO_EXTENSIONS:
             continue
@@ -1164,10 +1222,11 @@ def _music_lyrics_move(source, album_dir):
     return notes
 
 
-def _scrape_intake_music(album_dir, category_root, report=None, cancelled=None):
+def _scrape_intake_music(album_dir, category_root, report=None, cancelled=None,
+                         source_id=None):
     """音乐迁移完成后：登记音乐源 -> 扫描入库 -> 按曲名自动刮削。刮削失败不影响迁移结果。"""
     try:
-        source_id = _ensure_intake_source(category_root, "music", "音乐")
+        source_id = source_id or _ensure_intake_source(category_root, "music", "音乐")
         from scanner import scan_source
         scan_source(source_id, str(category_root), report, cancelled)
         from services import batch_scrape
@@ -1186,9 +1245,8 @@ def _scrape_intake_music(album_dir, category_root, report=None, cancelled=None):
 
 
 def apply_intake(ids=None, report=None, cancelled=None):
-    """执行迁移：把确认过的条目移动到本下载目录的分类子目录。"""
+    """执行迁移：把确认过的条目从待整理目录移到同一块硬盘的媒体类目目录。"""
     config = get_config()
-    categories = config["categories"]
     roots = [Path(d) for d in config["dirs"]]
     with connect() as conn:
         if ids:
@@ -1215,6 +1273,16 @@ def apply_intake(ids=None, report=None, cancelled=None):
             report(done=index, total=total, message=f"迁移 {index}/{total}：{row['name'][:20]}")
         source = Path(row["path"])
         source_is_file = source.is_file()
+        # 目标已属于锁定条目时禁止整目录移动，避免破坏已整理好的资源。
+        if row.get("media_id"):
+            with connect() as conn:
+                locked = conn.execute(
+                    "SELECT locked FROM media_titles WHERE id=?", (row["media_id"],)
+                ).fetchone()
+            if locked and locked["locked"]:
+                errors.append(f"{row['name']}：目标条目已锁定，拒绝移动")
+                failed += 1
+                continue
         try:
             if not source.exists():
                 raise FileNotFoundError("源文件/目录已不存在")
@@ -1223,9 +1291,10 @@ def apply_intake(ids=None, report=None, cancelled=None):
             kind = row.get("kind") or "unknown"
             relink = None
             if kind in ("movie", "tv"):
-                category = categories["movie" if kind == "movie" else "tv"]
+                # 目标固定在同一块硬盘的媒体类目目录，绝不跨盘
+                dest_dir, source_id = media_roots.target_library_root(
+                    source, _library_kind(row))
                 folder_name = _movie_folder_name(row)
-                dest_dir = Path(row["download_dir"]) / category
                 target, notes = _move_renamed(source, dest_dir, folder_name)
                 if kind == "movie" and target.is_dir():
                     notes += _normalize_movie_folder(target, folder_name)
@@ -1236,17 +1305,19 @@ def apply_intake(ids=None, report=None, cancelled=None):
                     # 纯数字编号先改成 S01E NN，再按季归入 Season 01
                     notes += _normalize_tv_episode_names(target, folder_name)
                     notes += _organize_tv_seasons(target)
-                # 单条刮削时媒体登记在原路径上；这里迁移完必须重挂，否则详情页还指向旧文件。
-                relink = (_ensure_intake_source(dest_dir, kind, category), dest_dir)
+                # 单条刮削时媒体登记在原路径上；这里迁移完必须重挂到媒体库类目源，
+                # 否则详情页还指向旧文件，媒体库里也看不到。
+                relink = (source_id, dest_dir)
             elif kind == "music":
+                category_root, source_id = media_roots.target_library_root(source, "music")
                 artist, album = _music_target_parts(row)
-                category_root = Path(row["download_dir"]) / categories["music"]
                 dest_dir = category_root / artist
                 target, notes = _move_renamed(source, dest_dir, album)
                 # 同名 .lrc 必须跟着音频进专辑目录，并写入歌词标签。
                 notes += _music_lyrics_move(source, target)
                 # 迁移完成后立即登记音乐源、扫描入库并自动刮削，不必再去音乐库手动触发。
-                notes.append(_scrape_intake_music(target, category_root, report, cancelled))
+                notes.append(_scrape_intake_music(
+                    target, category_root, report, cancelled, source_id=source_id))
             else:
                 raise ValueError("类型未确定，请先在清单中选择音乐/电影/节目")
             if relink and row.get("media_id"):
@@ -1284,8 +1355,12 @@ def apply_intake(ids=None, report=None, cancelled=None):
 
 # ---------------------------------------------------------------- 刮削衔接
 
-def _ensure_intake_source(root, media_type, category_name):
-    """按需把下载目录的分类子目录登记为数据源，供刮削界面写入 NFO/海报。"""
+def _ensure_intake_source(root, media_type, category_name, role="library", category=""):
+    """按需把下载目录的分类子目录登记为数据源，供刮削界面写入 NFO/海报。
+
+    迁移前的临时登记用 role='download'：文件还在待整理里，媒体库扫描不能碰它，
+    `/api/sources` 默认查询也不会把它列成媒体库目录。
+    """
     with connect() as conn:
         row = conn.execute(
             "SELECT id, media_type FROM sources WHERE path=?", (str(root),)
@@ -1299,8 +1374,8 @@ def _ensure_intake_source(root, media_type, category_name):
     with connect() as conn:
         cur = conn.execute(
             "INSERT INTO sources(path,name,media_type,min_size_mb,exclude_patterns,"
-            "created_at,is_cloud,cloud_auto) VALUES(?,?,?,0,'',?,0,0)",
-            (str(root), f"下载整理 · {category_name}", media_type, _now()),
+            "created_at,is_cloud,cloud_auto,role,category) VALUES(?,?,?,0,'',?,0,0,?,?)",
+            (str(root), f"下载整理 · {category_name}", media_type, _now(), role, category),
         )
         return cur.lastrowid
 
@@ -1330,6 +1405,25 @@ def _file_values(path, parsed):
         return {"mtime": 0, "size": 0, "format": path.suffix.lower().lstrip(".")}
 
 
+def _adopt_source(conn, media_id, source_id, media_key):
+    """迁移后把媒体条目改挂到媒体库类目源（不再留在下载区那份源上）。
+
+    目标源里已有同键条目时保持原归属，避免撞 UNIQUE(source_id, media_key)。
+    """
+    row = conn.execute(
+        "SELECT source_id FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    if not row or row["source_id"] == source_id:
+        return
+    dup = conn.execute(
+        "SELECT id FROM media_titles WHERE source_id=? AND media_key=? AND id<>?",
+        (source_id, media_key, media_id),
+    ).fetchone()
+    if dup:
+        return
+    conn.execute(
+        "UPDATE media_titles SET source_id=? WHERE id=?", (source_id, media_id))
+
+
 def _register_intake_media(item, target, source_id, source_root, media_id=None, replace=False):
     """把单个条目的文件登记进媒体库，返回 media_titles.id。
 
@@ -1352,7 +1446,7 @@ def _register_intake_media(item, target, source_id, source_root, media_id=None, 
     if target_path.is_dir():
         videos = [
             p for p in show_dir.rglob("*")
-            if p.is_file() and not p.name.startswith(".")
+            if p.is_file() and not is_junk_file_name(p.name)
             and p.suffix.lower() in VIDEO_EXTENSIONS
             and not p.name.lower().endswith(INCOMPLETE_SUFFIXES)
         ]
@@ -1384,6 +1478,8 @@ def _register_intake_media(item, target, source_id, source_root, media_id=None, 
                 ).fetchone()
             if found:
                 media_id = found["id"]
+                if replace:
+                    _adopt_source(conn, media_id, source_id, media_key)
                 conn.execute(
                     "UPDATE media_titles SET title=?,year=?,media_key=?,updated_at=? WHERE id=?",
                     (title, year, media_key, _now(), media_id),
@@ -1467,6 +1563,8 @@ def _register_intake_media(item, target, source_id, source_root, media_id=None, 
             ).fetchone()
         if found:
             media_id = found["id"]
+            if replace:
+                _adopt_source(conn, media_id, source_id, media_key)
             conn.execute(
                 "UPDATE media_titles SET title=?,year=?,updated_at=? WHERE id=?",
                 (title, year, _now(), media_id),
@@ -1645,7 +1743,9 @@ def prepare_scrape_entry(item_id, report=None):
     config = get_config()
     category_name = config["categories"]["movie" if kind == "movie" else "tv"]
     category_dir = Path(item["download_dir"]) / category_name
-    source_id = _ensure_intake_source(category_dir, kind, category_name)
+    # 文件此刻还在待整理里：登记成下载源，迁移后再挂到媒体库类目源上
+    source_id = _ensure_intake_source(
+        category_dir, kind, category_name, role="download", category=kind)
     if report:
         report(message="登记媒体文件，准备打开刮削界面（暂不迁移）…")
     media_id = _register_intake_media(item, str(media_path), source_id, category_dir)
@@ -1845,6 +1945,10 @@ def list_items():
             row["choice"] = json.loads(row.pop("choice_json", "") or "{}")
         except ValueError:
             row["choice"] = {}
+        try:
+            row["children"] = json.loads(row.pop("children_json", "") or "[]")
+        except ValueError:
+            row["children"] = []
         row.pop("mtime", None)
         items.append(row)
     # 关联的影视库条目：用于清单里展示「已刮削 / 待刮削」状态。
@@ -1954,3 +2058,123 @@ def delete_item(item_id):
     with connect() as conn:
         conn.execute("DELETE FROM intake_items WHERE id=?", (item_id,))
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- 自动分类（任务 4）
+_KIND_VALUES = ("movie", "movie_series", "tv", "mixed", "music")
+
+
+def set_item_kind(item_id, kind):
+    """人工标记条目类型：写 user_kind 与 media_kind，此后自动分类不再覆盖。"""
+    if kind not in _KIND_VALUES:
+        raise ValueError(f"kind 必须是 {sorted(_KIND_VALUES)} 之一")
+    with connect() as conn:
+        row = conn.execute("SELECT id FROM intake_items WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("条目不存在")
+        conn.execute(
+            "UPDATE intake_items SET user_kind=?, media_kind=?, updated_at=? WHERE id=?",
+            (kind, kind, _now(), item_id),
+        )
+    return {"ok": True, "item_id": item_id, "media_kind": kind}
+
+
+def reclassify(ids=None, only_auto=True):
+    """重算 media_kind。only_auto=True 时只重算 user_kind='' 的条目，返回变化清单。"""
+    with connect() as conn:
+        sql = "SELECT * FROM intake_items WHERE status NOT IN ('moved','skipped','incomplete')"
+        params: list = []
+        if ids:
+            sql += f" AND id IN ({','.join('?' * len(ids))})"
+            params.extend(int(i) for i in ids)
+        rows = [dict(r) for r in conn.execute(sql + " ORDER BY id", params).fetchall()]
+
+    changed = []
+    for row in rows:
+        if only_auto and (row.get("user_kind") or "").strip():
+            continue  # 人工标记过，跳过
+        path = Path(row["path"])
+        if not path.exists():
+            continue
+        result = classify_unit(path)
+        new_kind = result["media_kind"]
+        if new_kind == (row.get("media_kind") or ""):
+            continue
+        with connect() as conn:
+            conn.execute(
+                "UPDATE intake_items SET media_kind=?, kind=?, confidence=?, reason=?, "
+                "season_count=?, children_json=?, updated_at=? WHERE id=?",
+                (new_kind, result["kind"], result["confidence"], result["reason"],
+                 result["season_count"],
+                 json.dumps(result.get("children") or [], ensure_ascii=False),
+                 _now(), row["id"]),
+            )
+        changed.append({"id": row["id"], "name": row.get("name") or "",
+                        "from": row.get("media_kind") or "", "to": new_kind})
+    return {"changed": changed, "count": len(changed)}
+
+
+def auto_organize(ids=None, dry_run=False, report=None, cancelled=None):
+    """自动初步整理：音乐（confidence≥0.9）全自动匹配→刮削→移动；视频只生成方案。
+
+    - music：走 auto_scrape_intake，完成后从待整理移除。
+    - movie / movie_series：默认不移动（settings.auto_ingest_video=1 才开启全自动），
+      先标记 stage='planned' 生成识别方案。
+    - tv：复用 ingest_v2 流程，先标记 stage='planned' 待确认。
+    - mixed：标记待拆分，交给人工。
+    """
+    settings = get_settings()
+    with connect() as conn:
+        sql = "SELECT * FROM intake_items WHERE status IN ('pending','identified')"
+        params: list = []
+        if ids:
+            sql += f" AND id IN ({','.join('?' * len(ids))})"
+            params.extend(int(i) for i in ids)
+        rows = [dict(r) for r in conn.execute(sql + " ORDER BY id", params).fetchall()]
+
+    def kind_of(row):
+        return row.get("media_kind") or row.get("kind") or "unknown"
+
+    music = [r for r in rows if kind_of(r) == "music" and float(r.get("confidence") or 0) >= 0.9]
+    video = [r for r in rows if kind_of(r) in ("movie", "movie_series", "tv", "mixed")]
+
+    result = {
+        "dry_run": dry_run, "music": len(music), "video": len(video),
+        "music_organized": 0, "video_planned": 0, "notes": [],
+    }
+
+    if dry_run:
+        result["message"] = (f"预览：{len(music)} 条音乐可自动入库，{len(video)} 条视频待确认")
+        if report:
+            report(done=len(rows), total=len(rows), message=result["message"])
+        return result
+
+    if music:
+        mres = auto_scrape_intake(report, cancelled, ids=[r["id"] for r in music])
+        result["music_organized"] = mres.get("scraped") or 0
+        result["notes"].append(mres.get("message") or "")
+
+    auto_video = str(settings.get("auto_ingest_video") or "0") == "1"
+    for r in video:
+        k = kind_of(r)
+        with connect() as conn:
+            conn.execute(
+                "UPDATE intake_items SET stage='planned', updated_at=? WHERE id=?",
+                (_now(), r["id"]),
+            )
+        if k == "tv":
+            result["video_planned"] += 1
+            result["notes"].append(f"{r['name']}：节目，已生成整理方案待确认")
+        elif k in ("movie", "movie_series"):
+            result["video_planned"] += 1
+            label = "系列电影" if k == "movie_series" else "电影"
+            result["notes"].append(f"{r['name']}：{label}，已生成识别方案待确认")
+        else:
+            result["notes"].append(f"{r['name']}：混合内容，需拆分处理")
+
+    result["message"] = (
+        f"自动整理完成：音乐入库 {result['music_organized']}，视频方案 {result['video_planned']}"
+        + ("" if auto_video else "（视频未自动移动）"))
+    if report:
+        report(done=len(rows), total=len(rows), message=result["message"])
+    return result

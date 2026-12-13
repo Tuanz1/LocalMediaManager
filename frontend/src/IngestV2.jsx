@@ -58,6 +58,11 @@ function groupEpisodes(group, selectedSources) {
 }
 
 function defaultSources(group) {
+  // 由 S01/S02 裸季目录合并而来的组，各来源集号互补（如 1-12 / 13-22），
+  // 必须全部选中才能拼出完整一季；否则按覆盖率选单一来源即可。
+  if (group.merged_from && group.merged_from.length > 1) {
+    return group.sources.map((s) => s.key)
+  }
   // 默认只选覆盖率最高的来源；覆盖率相同再比质量。
   const best = group.sources[0]
   return best ? [best.key] : []
@@ -100,11 +105,11 @@ function anyMultiSource(groups) {
   return (groups || []).some((g) => (g.sources || []).length > 1)
 }
 
-export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) {
+export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey, settings = {} }) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
-  const [filter, setFilter] = useState('todo')
+  const [filter, setFilter] = useState('')
   const [selectedId, setSelectedId] = useState(null)
   const [detail, setDetail] = useState(null)
   const [detailLoading, setDetailLoading] = useState(false)
@@ -114,7 +119,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
   const [preview, setPreview] = useState(null)
   const [busy, setBusy] = useState('')
   const [toast, setToast] = useState('')
-  const [deleteConfirm, setDeleteConfirm] = useState('')
+  const [deleteAcked, setDeleteAcked] = useState(false)
   const [searchState, setSearchState] = useState({ query: '', results: null, loading: false })
   const [selectedSeason, setSelectedSeason] = useState(null)
   // 系列合集：拆出来的 10 部电影逐条改名 + 刮削 + 迁移，全部在同一屏里完成
@@ -151,9 +156,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
   const filtered = useMemo(() => {
     const kw = query.trim().toLowerCase()
     return items.filter((item) => {
-      if (filter === 'todo' && ['moved', 'skipped'].includes(item.status)) return false
       if (filter === 'done' && !['moved', 'skipped'].includes(item.status)) return false
-      if (filter === 'movie' && item.kind !== 'movie') return false
       if (filter === 'tv' && item.kind !== 'tv') return false
       if (filter === 'music' && item.kind !== 'music') return false
       if (!kw) return true
@@ -162,7 +165,6 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
   }, [items, filter, query])
 
   const counts = data?.counts || {}
-  const todoCount = items.filter((i) => !['moved', 'skipped'].includes(i.status)).length
 
   const openItem = async (item, opts = {}) => {
     // 系列合集里的单片：点清单里的任意一部，直接打开整份合集清单（10 部一行一部），
@@ -175,7 +177,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     setDetail(null)
     setPreview(null)
     setStep(0)
-    setDeleteConfirm('')
+    setDeleteAcked(false)
     setSelectedSeason(null)
     setDetailLoading(true)
     setSearchState({ query: item.clean_title || item.title_guess || item.name, results: null, loading: false })
@@ -469,7 +471,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     try {
       const res = await api.ingestV2ApplyTask(itemId, { ...payload, auto_delete: true })
       // 收起详情工作台，回到清单列表，让任务中心浮层完整显示进度。
-      setSelectedId(null); setDetail(null); setPreview(null); setStep(0); setDeleteConfirm('')
+      setSelectedId(null); setDetail(null); setPreview(null); setStep(0); setDeleteAcked(false)
       if (res?.task_id && startTask) {
         startTask(res.task_id, { refreshIngest: true }, `整理节目 · ${detail.name}`)
         flash('已开始后台整理，未采用来源将移到废纸篓，进度见任务中心')
@@ -487,8 +489,8 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
   const apply = async () => {
     if (!detail) return
     if (isMultiSourceTv) return autoDeleteApply()
-    if (preview?.summary?.deletes && deleteConfirm !== '删除') {
-      flash('请先在删除确认框里输入「删除」')
+    if (preview?.summary?.deletes && !deleteAcked) {
+      flash('请先勾选删除确认')
       return
     }
     const itemId = detail.item_id
@@ -496,7 +498,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     try {
       // 所有整理都走后台任务：迁移与废纸篓删除都不会阻塞界面，进度由任务中心统一展示。
       const res = await api.ingestV2ApplyTask(itemId, buildPayload())
-      setSelectedId(null); setDetail(null); setPreview(null); setStep(0); setDeleteConfirm('')
+      setSelectedId(null); setDetail(null); setPreview(null); setStep(0); setDeleteAcked(false)
       if (res?.task_id && startTask) {
         startTask(res.task_id, { refreshIngest: true }, `整理 · ${detail.name || detail.title || ''}`)
         flash('已开始后台整理，未采用来源将移到废纸篓，进度见任务中心')
@@ -549,14 +551,6 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
     <div className="ig-page">
       <div className="ig-stats">
         <div className="stat-card">
-          <div className="ico purple"><Icon name="inbox" size={16} /></div>
-          <div><div className="num">{todoCount}</div><div className="lbl">待整理</div></div>
-        </div>
-        <div className="stat-card">
-          <div className="ico cyan"><Icon name="film" size={16} /></div>
-          <div><div className="num">{items.filter((i) => i.kind === 'movie' && !['moved', 'skipped'].includes(i.status)).length}</div><div className="lbl">电影条目</div></div>
-        </div>
-        <div className="stat-card">
           <div className="ico pink"><Icon name="tv" size={16} /></div>
           <div><div className="num">{items.filter((i) => i.kind === 'tv' && !['moved', 'skipped'].includes(i.status)).length}</div><div className="lbl">节目条目</div></div>
         </div>
@@ -581,7 +575,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
             </button>
           </div>
           <div className="ig-filters">
-            {[['todo', '待整理'], ['movie', '电影'], ['tv', '节目'], ['music', '音乐'], ['done', '已完成']].map(([key, label]) => (
+            {[['', '全部'], ['tv', '节目'], ['music', '音乐'], ['done', '已完成']].map(([key, label]) => (
               <button key={key} className={`ig-chip${filter === key ? ' on' : ''}`} onClick={() => setFilter(key)}>{label}</button>
             ))}
           </div>
@@ -590,8 +584,8 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
             {!loading && !filtered.length && (
               <div className="ig-empty">
                 <Icon name="inbox" size={22} />
-                <strong>没有待整理的条目</strong>
-                <span>把下载好的目录放进下载根目录，然后点「扫描」。</span>
+                <strong>没有条目</strong>
+                <span>把下载好的目录放进对应硬盘的 待整理 目录，然后点「扫描」。</span>
               </div>
             )}
             {filtered.map((item) => {
@@ -645,7 +639,7 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
               item={currentItem} detail={detail} step={step} setStep={setStep}
               state={movieState} setState={setMovieState}
               preview={preview} runPreview={runPreview} apply={apply} busy={busy}
-              deleteConfirm={deleteConfirm} setDeleteConfirm={setDeleteConfirm}
+              deleteAcked={deleteAcked} setDeleteAcked={setDeleteAcked}
               searchState={searchState} setSearchState={setSearchState}
               onSkip={() => skipItem(currentItem)} onRemove={() => removeItem(currentItem)}
               onSplit={openCollection} onBackToCollection={collection ? backToCollection : null}
@@ -658,12 +652,13 @@ export default function IngestV2({ startTask, onCounts, onAddDir, refreshKey }) 
               item={currentItem} detail={detail} step={step} setStep={setStep}
               state={tvState} setState={setTvState}
               preview={preview} runPreview={runPreview} apply={apply} busy={busy}
-              deleteConfirm={deleteConfirm} setDeleteConfirm={setDeleteConfirm}
+              deleteAcked={deleteAcked} setDeleteAcked={setDeleteAcked}
               searchState={searchState} setSearchState={setSearchState}
               selectedSeason={selectedSeason} setSelectedSeason={setSelectedSeason}
               onSkip={() => skipItem(currentItem)} onRemove={() => removeItem(currentItem)}
               onSplit={openCollection} onBackToCollection={collection ? backToCollection : null}
               flash={flash} reload={() => load(true)}
+              settings={settings}
             />
           )}
           {selectedId && !detailLoading && detail && !['movie', 'tv'].includes(detail.kind) && (
@@ -722,7 +717,7 @@ function Foot({ left, right }) {
   return <div className="ig-foot"><div>{left}</div><div className="ig-foot-right">{right}</div></div>
 }
 
-function PreviewPanel({ preview, deleteConfirm, setDeleteConfirm, autoDelete }) {
+function PreviewPanel({ preview, deleteAcked, setDeleteAcked, autoDelete }) {
   if (!preview) return <div className="ig-empty">正在生成迁移预览…</div>
   const { ops, deletes, skipped, summary } = preview
   return (
@@ -781,12 +776,10 @@ function PreviewPanel({ preview, deleteConfirm, setDeleteConfirm, autoDelete }) 
           {autoDelete ? (
             <span>将自动把 {summary.deletes} 个未采用来源移到废纸篓（{fmtSize(summary.delete_bytes)}），无需确认，进度见任务中心。</span>
           ) : (
-            <>
-              <span>
-                将把 {summary.deletes} 个文件移到废纸篓（{fmtSize(summary.delete_bytes)}），可撤销。输入「删除」确认：
-              </span>
-              <input value={deleteConfirm} onChange={(e) => setDeleteConfirm(e.target.value)} placeholder="删除" />
-            </>
+            <label className="check-field">
+              <input type="checkbox" checked={deleteAcked} onChange={(e) => setDeleteAcked(e.target.checked)} />
+              <span>我已知晓将删除 {summary.deletes} 项，可恢复自废纸篓</span>
+            </label>
           )}
         </div>
       )}
@@ -869,7 +862,7 @@ function SearchBox({ kind, searchState, setSearchState, onPick, flash }) {
 /* ------------------------------------------------------------------ 电影 */
 
 function MovieWorkbench({ item, detail, step, setStep, state, setState, preview, runPreview, apply, busy,
-  deleteConfirm, setDeleteConfirm, searchState, setSearchState, onSkip, onRemove, onSplit,
+  deleteAcked, setDeleteAcked, searchState, setSearchState, onSkip, onRemove, onSplit,
   onBackToCollection, onConfirmPick, flash, reload }) {
   const videos = detail.videos || []
   const multi = videos.length > 1
@@ -879,7 +872,7 @@ function MovieWorkbench({ item, detail, step, setStep, state, setState, preview,
   const steps = structured ? ['判断结构', '确认影片', '预览执行'] : ['确认影片', '预览执行']
   const confirmStep = structured ? 1 : 0
   const previewStep = structured ? 2 : 1
-  const deleteBlocked = !!preview?.summary?.deletes && deleteConfirm !== '删除'
+  const deleteBlocked = !!preview?.summary?.deletes && !deleteAcked
   const previewReqRef = useRef('')
 
   // 从合集「确认并迁移」直接落到预览步骤时，预览还没生成——这里补一次，
@@ -1082,7 +1075,7 @@ function MovieWorkbench({ item, detail, step, setStep, state, setState, preview,
         )}
 
         {step === previewStep && (
-          <PreviewPanel preview={preview} deleteConfirm={deleteConfirm} setDeleteConfirm={setDeleteConfirm} />
+          <PreviewPanel preview={preview} deleteAcked={deleteAcked} setDeleteAcked={setDeleteAcked} />
         )}
       </div>
 
@@ -1092,7 +1085,7 @@ function MovieWorkbench({ item, detail, step, setStep, state, setState, preview,
           ? <>
               <button className="btn subtle" onClick={runPreview} disabled={busy === 'preview'}>重新预览</button>
               <button className="btn" onClick={apply} disabled={busy === 'apply' || deleteBlocked}
-                title={deleteBlocked ? '请先在下方输入「删除」确认' : ''}>
+                title={deleteBlocked ? '请先勾选删除确认' : ''}>
                 {busy === 'apply' ? '执行中…' : (deleteBlocked ? '需确认删除' : '执行迁移')}
               </button>
             </>
@@ -1107,8 +1100,8 @@ function MovieWorkbench({ item, detail, step, setStep, state, setState, preview,
 /* ------------------------------------------------------------------ 节目 */
 
 function TvWorkbench({ item, detail, step, setStep, state, setState, preview, runPreview, apply, busy,
-  deleteConfirm, setDeleteConfirm, searchState, setSearchState, selectedSeason, setSelectedSeason,
-  onSkip, onRemove, onSplit, onBackToCollection, flash, reload }) {
+  deleteAcked, setDeleteAcked, searchState, setSearchState, selectedSeason, setSelectedSeason,
+  onSkip, onRemove, onSplit, onBackToCollection, flash, reload, settings = {} }) {
   const groups = detail.groups || []
   const [switching, setSwitching] = useState(false)
   // TMDB 每季的官方集数：单源季唯一要比的就是「缺不缺集」
@@ -1126,7 +1119,7 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
   }, [item.id, state.tmdb_id])
   // 多来源节目：未采用来源自动删除，不需要手输「删除」确认。
   const autoDelete = !!detail?.multi_source
-  const deleteBlocked = !!preview?.summary?.deletes && deleteConfirm !== '删除' && !autoDelete
+  const deleteBlocked = !!preview?.summary?.deletes && !deleteAcked && !autoDelete
   // 映射为 -1 的季组表示「忽略」：文件原样留在下载目录，不进迁移计划
   const ignoredGroups = groups.filter((g) => Number(state.mapping[g.key]) === -1)
   const activeGroups = groups.filter((g) => Number(state.mapping[g.key]) !== -1)
@@ -1390,11 +1383,17 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
               </div>
             </div>
             <SearchBox kind="tv" searchState={searchState} setSearchState={setSearchState} flash={flash}
-              onPick={(cand) => setState({
-                ...state, title: cand.title, year: cand.year, tmdb_id: cand.id,
-                poster: cand.poster, overview: cand.overview,
-                seasonTotal: Number(cand.seasons) || state.seasonTotal,
-              })} />
+              onPick={(cand) => {
+                setState({
+                  ...state, title: cand.title, year: cand.year, tmdb_id: cand.id,
+                  poster: cand.poster, overview: cand.overview,
+                  seasonTotal: Number(cand.seasons) || state.seasonTotal,
+                })
+                if (step === 0 && settings.ingest_auto_next_step !== '0' && groups.length > 0) {
+                  setStep(1)
+                  flash(`已选中《${cand.title}》，进入对季`)
+                }
+              }} />
             <div className="ig-aside-line">
               <Icon name="film" size={13} />
               <span>这一条其实是多部电影（剧场版 / 影版合集）？</span>
@@ -1685,7 +1684,7 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
         )}
 
         {step === previewStep && (
-          <PreviewPanel preview={preview} deleteConfirm={deleteConfirm} setDeleteConfirm={setDeleteConfirm}
+          <PreviewPanel preview={preview} deleteAcked={deleteAcked} setDeleteAcked={setDeleteAcked}
             autoDelete={autoDelete} />
         )}
       </div>
@@ -1696,7 +1695,7 @@ function TvWorkbench({ item, detail, step, setStep, state, setState, preview, ru
           ? <>
               <button className="btn subtle" onClick={runPreview} disabled={busy === 'preview'}>重新预览</button>
               <button className="btn" onClick={apply} disabled={busy === 'apply' || deleteBlocked}
-                title={deleteBlocked ? '请先在下方输入「删除」确认' : ''}>
+                title={deleteBlocked ? '请先勾选删除确认' : ''}>
                 {busy === 'apply' ? '执行中…'
                   : deleteBlocked ? '需确认删除'
                   : autoDelete ? '执行并删除未采用来源' : '执行迁移'}

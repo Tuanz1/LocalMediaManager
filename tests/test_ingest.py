@@ -78,14 +78,16 @@ def test_unique_child_avoids_collision(tmp_path):
     assert ingest._unique_child(tmp_path, "Season 01").name == "Season 01 (3)"
 
 
-def _isolated_ingest_db(tmp_path, monkeypatch):
-    """把 ingest 的读写重定向到临时库，避免测试污染真实媒体库。"""
+def _isolated_ingest_db(tmp_path, monkeypatch, dirs=None, roots=None):
+    """把 ingest / media_roots 的读写重定向到临时库，避免测试污染真实媒体库。"""
     import contextlib
     import sqlite3
 
     import db as dbmod
+    import media_roots
 
     path = tmp_path / "ingest-test.db"
+    root_list = [Path(r) for r in (roots if roots is not None else [tmp_path])]
 
     @contextlib.contextmanager
     def fake_connect():
@@ -99,9 +101,19 @@ def _isolated_ingest_db(tmp_path, monkeypatch):
 
     with fake_connect() as conn:
         conn.executescript(dbmod.SCHEMA)
+        for root in root_list:
+            conn.execute(
+                "INSERT INTO media_roots(path,name,created_at,download_dir,auto_categories) "
+                "VALUES(?,?,?,?,1)",
+                (str(root.resolve()), root.name, "2024-01-01T00:00:00",
+                 str(root.resolve() / "待整理")),
+            )
     monkeypatch.setattr(ingest, "connect", fake_connect)
+    # 迁移目标由 media_roots 按根目录决定，同样必须指向临时库
+    monkeypatch.setattr(media_roots, "connect", fake_connect)
+    monkeypatch.setattr(ingest, "get_settings", lambda: {})
     monkeypatch.setattr(ingest, "get_config", lambda: {
-        "dirs": [str(tmp_path)],
+        "dirs": [str(d) for d in (dirs if dirs is not None else [tmp_path])],
         "categories": {"movie": "电影", "tv": "节目", "music": "音乐"},
     })
     return fake_connect
@@ -448,12 +460,15 @@ def test_scan_repairs_legacy_mp4_audio_stats(tmp_path, monkeypatch):
     target = tmp_path / "节目" / "狼与香辛料 系列"
     for i in range(1, 4):
         _touch(target / f"S01E{i:02d}.mp4", 32)
+    # 源路径仍存在（放在分类子目录里，不参与顶层扫描），记录才会保留下来修统计。
+    source = tmp_path / "节目" / "旧下载源" / "狼与香辛料 系列"
+    source.mkdir(parents=True)
     with fake_connect() as conn:
         conn.execute(
             "INSERT INTO intake_items(download_dir,path,name,kind,status,video_count,"
             "audio_count,file_count,target_name,reason,mtime,updated_at) "
             "VALUES(?,?,?,'tv','moved',0,3,3,?,'目录内只有音频文件（3 个）',0,'')",
-            (str(tmp_path), str(tmp_path / "狼与香辛料 系列"), "狼与香辛料 系列",
+            (str(tmp_path), str(source), "狼与香辛料 系列",
              str(target)),
         )
     ingest.scan_intake()
@@ -491,40 +506,141 @@ def test_update_item_backfills_manual_match(tmp_path, monkeypatch):
     assert row["confidence"] == 0.88 and row["status"] == "confirmed"
 
 
-def test_migration_relinks_media_from_download_root(tmp_path, monkeypatch):
-    """单条刮削登记在原路径，批量迁移后媒体路径必须重挂到新目录。"""
+def test_migration_relinks_media_to_library_source(tmp_path, monkeypatch):
+    """单条刮削登记在待整理里，批量迁移后媒体必须重挂到同盘的类目源。"""
     import json
 
-    _isolated_ingest_db(tmp_path, monkeypatch)
-    folder = tmp_path / "钢铁侠 1"
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch, dirs=[tmp_path / "待整理"])
+    staging = tmp_path / "待整理"
+    folder = staging / "钢铁侠 1"
     video = folder / "钢铁侠 1.mkv"
     _touch(video, 64)
-    with ingest.connect() as conn:
+    with fake_connect() as conn:
         item_id = conn.execute(
             "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
             "choice_json,mtime,updated_at) VALUES(?,?,?,'movie','confirmed','钢铁侠 1',?,0,'')",
-            (str(tmp_path), str(folder), folder.name,
+            (str(staging), str(folder), folder.name,
              json.dumps({"title": "钢铁侠", "year": "2008", "external_id": "1726"},
                         ensure_ascii=False)),
         ).lastrowid
     prepared = ingest.prepare_scrape_entry(item_id)
     media_id = prepared["media_id"]
-    with ingest.connect() as conn:
-        before = conn.execute("SELECT path FROM movie_files WHERE title_id=?", (media_id,)).fetchone()["path"]
-    assert before == str(video)
+    with fake_connect() as conn:
+        before = conn.execute(
+            "SELECT path,source_id FROM movie_files WHERE title_id=?", (media_id,)).fetchone()
+    assert before["path"] == str(video)
 
     result = ingest.apply_intake([item_id])
     assert result["failed"] == 0, result["errors"]
-    with ingest.connect() as conn:
-        after = conn.execute("SELECT path,rel_path FROM movie_files WHERE title_id=?", (media_id,)).fetchone()
-        key = conn.execute("SELECT media_key FROM media_titles WHERE id=?", (media_id,)).fetchone()["media_key"]
+    with fake_connect() as conn:
+        after = conn.execute(
+            "SELECT path,rel_path,source_id FROM movie_files WHERE title_id=?",
+            (media_id,)).fetchone()
+        key = conn.execute(
+            "SELECT media_key,source_id FROM media_titles WHERE id=?", (media_id,)).fetchone()
+        source = conn.execute("SELECT * FROM sources WHERE id=?", (key["source_id"],)).fetchone()
     assert Path(after["path"]).exists()
-    assert after["path"] != before
-    assert after["rel_path"] in key
+    assert after["path"] != before["path"]
+    assert Path(after["path"]).parent == tmp_path / "电影" / "钢铁侠 (2008)"
+    assert after["rel_path"] in key["media_key"]
+    # 迁移后条目挂在媒体库类目源上，而不是下载区那份源
+    assert after["source_id"] == key["source_id"] == source["id"]
+    assert (source["role"], source["category"]) == ("library", "movie")
+    assert Path(source["path"]) == tmp_path / "电影"
 
 
-def test_scan_skips_empty_shell_directory(tmp_path, monkeypatch):
-    """多部影片分别归集后留下的空目录不应重新出现在待办清单。"""
+def test_apply_intake_moves_staging_into_library_category(tmp_path, monkeypatch):
+    """待整理里的资源确认后进入同盘类目目录，不在待整理里残留。"""
+    import json
+
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch, dirs=[tmp_path / "待整理"])
+    staging = tmp_path / "待整理"
+    folder = staging / "飞屋环游记 2009 1080p"
+    _touch(folder / "飞屋环游记.2009.1080p.mkv", 64)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "choice_json,mtime,updated_at) VALUES(?,?,?,'movie','confirmed','飞屋环游记',?,0,'')",
+            (str(staging), str(folder), folder.name,
+             json.dumps({"title": "飞屋环游记", "year": "2009"}, ensure_ascii=False)),
+        ).lastrowid
+
+    result = ingest.apply_intake([item_id])
+
+    assert result["moved"] == 1 and result["failed"] == 0, result["errors"]
+    target = tmp_path / "电影" / "飞屋环游记 (2009)"
+    assert (target / "飞屋环游记 (2009).mkv").exists()
+    assert not folder.exists()
+    with fake_connect() as conn:
+        row = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
+    assert row["status"] == "moved"
+    assert Path(row["target_name"]) == target
+
+
+def test_apply_intake_refuses_dir_outside_media_root(tmp_path, monkeypatch):
+    """下载目录不在任何媒体根目录下时明确报错，绝不搬到别的根目录。"""
+    media_root = tmp_path / "Media"
+    media_root.mkdir()
+    outside = tmp_path / "外部下载"
+    outside.mkdir()
+    fake_connect = _isolated_ingest_db(
+        tmp_path, monkeypatch, dirs=[outside], roots=[media_root])
+    folder = outside / "某电影 (2020)"
+    _touch(folder / "某电影.mkv", 32)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "mtime,updated_at) VALUES(?,?,?,'movie','confirmed','某电影',0,'')",
+            (str(outside), str(folder), folder.name),
+        ).lastrowid
+
+    result = ingest.apply_intake([item_id])
+
+    assert result["moved"] == 0 and result["failed"] == 1
+    assert "待整理目录未登记到媒体根目录" in result["errors"][0]
+    # 源文件原地不动，也没有在媒体根目录里凭空建出目录
+    assert (folder / "某电影.mkv").exists()
+    assert not (media_root / "电影").exists()
+
+
+def test_apply_intake_music_moves_into_library_music_dir(tmp_path, monkeypatch):
+    """音乐同样归入同盘的「音乐」类目目录，并复用该类目的 library 源。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch, dirs=[tmp_path / "待整理"])
+    staging = tmp_path / "待整理"
+    album = staging / "某歌手 - 某专辑"
+    for i in (1, 2):
+        _touch(album / f"{i:02d} 歌名.flac", 16)
+    seen = {}
+
+    def fake_scrape(target, category_root, report=None, cancelled=None, source_id=None):
+        seen.update({"target": str(target), "root": str(category_root),
+                     "source_id": source_id})
+        return "自动刮削已跳过"
+
+    monkeypatch.setattr(ingest, "_scrape_intake_music", fake_scrape)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,clean_title,"
+            "choice_json,mtime,updated_at) VALUES(?,?,?,'music','confirmed','某专辑','{}',0,'')",
+            (str(staging), str(album), album.name),
+        ).lastrowid
+
+    result = ingest.apply_intake([item_id])
+
+    assert result["moved"] == 1 and result["failed"] == 0, result["errors"]
+    target = tmp_path / "音乐" / "某歌手" / "某专辑"
+    assert (target / "01 歌名.flac").exists()
+    assert not album.exists()
+    assert Path(seen["root"]) == tmp_path / "音乐"
+    assert Path(seen["target"]) == target
+    with fake_connect() as conn:
+        source = conn.execute("SELECT * FROM sources WHERE id=?", (seen["source_id"],)).fetchone()
+    assert (source["role"], source["category"]) == ("library", "music")
+    assert Path(source["path"]) == tmp_path / "音乐"
+
+
+def test_scan_drops_empty_shell_directory_record(tmp_path, monkeypatch):
+    """空目录（多部影片归集后剩下的空壳）不留历史记录，也不再生成 skipped。"""
     fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
     shell = tmp_path / "钢铁侠 三部曲"
     shell.mkdir()
@@ -536,6 +652,82 @@ def test_scan_skips_empty_shell_directory(tmp_path, monkeypatch):
         ).lastrowid
     ingest.scan_intake()
     with fake_connect() as conn:
-        row = conn.execute("SELECT status,reason FROM intake_items WHERE id=?", (item_id,)).fetchone()
-    assert row["status"] == "skipped"
-    assert "空目录" in row["reason"]
+        rows = conn.execute("SELECT * FROM intake_items").fetchall()
+    assert rows == []
+    assert item_id  # 旧记录确实存在过，只是扫描后被清掉
+
+
+def test_scan_removes_records_for_missing_sources(tmp_path, monkeypatch):
+    """源路径已消失的 moved / skipped 历史记录，扫描后必须全部清掉。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    gone_dir = tmp_path / "已迁移走的本片"
+    gone_file = tmp_path / "已跳过.mkv"
+    with fake_connect() as conn:
+        conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,target_name,mtime,updated_at) "
+            "VALUES(?,?,?,'movie','moved',?,0,'')",
+            (str(tmp_path), str(gone_dir), gone_dir.name, str(tmp_path / "电影" / gone_dir.name)),
+        )
+        conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,mtime,updated_at) "
+            "VALUES(?,?,?,'unknown','skipped',0,'')",
+            (str(tmp_path), str(gone_file), gone_file.name),
+        )
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM intake_items").fetchone()[0] == 0
+
+
+def test_scan_keeps_records_for_existing_sources(tmp_path, monkeypatch):
+    """源文件仍在的记录照常保留（这里用未变化的 moved 记录验证不会被误删）。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    unit = tmp_path / "钢铁侠 (2008)"
+    _touch(unit / "钢铁侠 (2008).mkv", 32)
+    with fake_connect() as conn:
+        item_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,mtime,updated_at) "
+            "VALUES(?,?,?,'movie','moved',?, '')",
+            (str(tmp_path), str(unit), unit.name, unit.stat().st_mtime),
+        ).lastrowid
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        row = conn.execute("SELECT * FROM intake_items WHERE id=?", (item_id,)).fetchone()
+    assert row is not None and row["status"] == "moved"
+
+
+def test_scan_removes_children_with_missing_parent_source(tmp_path, monkeypatch):
+    """父记录源路径消失时，parent_id 指向它的子记录一并清理。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    parent_dir = tmp_path / "钢铁侠 1-3 合集"
+    with fake_connect() as conn:
+        parent_id = conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,mtime,updated_at) "
+            "VALUES(?,?,?,'movie','skipped',0,'')",
+            (str(tmp_path), str(parent_dir), parent_dir.name),
+        ).lastrowid
+        for i in (1, 2):
+            conn.execute(
+                "INSERT INTO intake_items(download_dir,path,name,kind,status,parent_id,mtime,updated_at) "
+                "VALUES(?,?,?,'movie','moved',?,0,'')",
+                (str(tmp_path), str(parent_dir / f"钢铁侠 {i}.mkv"), f"钢铁侠 {i}.mkv", parent_id),
+            )
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        rows = conn.execute("SELECT * FROM intake_items").fetchall()
+    assert rows == []
+
+
+def test_scan_ignores_hidden_directories(tmp_path, monkeypatch):
+    """隐藏目录（.subtitle-backups）不参与扫描，历史记录也不保留。"""
+    fake_connect = _isolated_ingest_db(tmp_path, monkeypatch)
+    hidden = tmp_path / ".subtitle-backups"
+    _touch(hidden / "某片.sup", 16)
+    with fake_connect() as conn:
+        conn.execute(
+            "INSERT INTO intake_items(download_dir,path,name,kind,status,mtime,updated_at) "
+            "VALUES(?,?,?,'unknown','pending',0,'')",
+            (str(tmp_path), str(hidden), hidden.name),
+        )
+    ingest.scan_intake()
+    with fake_connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM intake_items").fetchone()[0] == 0

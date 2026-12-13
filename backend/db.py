@@ -7,6 +7,17 @@ from pathlib import Path
 from config import DB_PATH, DEFAULT_SETTINGS, VIDEO_EXTENSIONS
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS media_roots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    download_dir TEXT DEFAULT '',
+    is_cloud INTEGER DEFAULT 0,
+    auto_categories INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_media_roots_path ON media_roots(path);
+
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     path TEXT NOT NULL UNIQUE,
@@ -17,7 +28,10 @@ CREATE TABLE IF NOT EXISTS sources (
     created_at TEXT NOT NULL,
     last_scan_at TEXT,
     is_cloud INTEGER DEFAULT 0,
-    cloud_auto INTEGER DEFAULT 0
+    cloud_auto INTEGER DEFAULT 0,
+    root_id INTEGER DEFAULT 0,
+    role TEXT DEFAULT 'library',
+    category TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS movie_franchises (
@@ -81,6 +95,10 @@ CREATE TABLE IF NOT EXISTS media_titles (
     season_count INTEGER DEFAULT 0,
     -- '' 按季编号；'absolute' 全剧绝对集号（动画长篇/网盘按集数分区）
     episode_order TEXT DEFAULT '',
+    locked INTEGER DEFAULT 0,
+    locked_at TEXT DEFAULT '',
+    lock_reason TEXT DEFAULT '',
+    complete INTEGER DEFAULT 0,
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, media_key)
 );
@@ -118,6 +136,7 @@ CREATE TABLE IF NOT EXISTS movie_files (
     UNIQUE(source_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_movie_files_title ON movie_files(title_id);
+CREATE INDEX IF NOT EXISTS idx_movie_files_title_updated ON movie_files(title_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS tv_seasons (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +151,8 @@ CREATE TABLE IF NOT EXISTS tv_seasons (
     updated_at TEXT NOT NULL,
     UNIQUE(title_id, season_number)
 );
+CREATE INDEX IF NOT EXISTS idx_tv_seasons_title ON tv_seasons(title_id);
+CREATE INDEX IF NOT EXISTS idx_tv_seasons_title_updated ON tv_seasons(title_id, updated_at);
 
 CREATE TABLE IF NOT EXISTS tv_episodes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -171,6 +192,7 @@ CREATE TABLE IF NOT EXISTS tv_episodes (
     UNIQUE(source_id, path)
 );
 CREATE INDEX IF NOT EXISTS idx_tv_episodes_title ON tv_episodes(title_id);
+CREATE INDEX IF NOT EXISTS idx_tv_episodes_title_updated ON tv_episodes(title_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_tv_episodes_season ON tv_episodes(season_id);
 
 -- 同一集存在多份文件时，落选副本记录在这里（文件不删除，仅供人工确认）
@@ -238,6 +260,70 @@ CREATE TABLE IF NOT EXISTS media_match_logs (
     created_at TEXT NOT NULL
 );
 
+-- 节目主题曲（Bangumi/Jikan best-effort 刮削）
+CREATE TABLE IF NOT EXISTS media_themes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,              -- op / ed / in / theme
+    order_no INTEGER NOT NULL DEFAULT 1,
+    song TEXT NOT NULL DEFAULT '',
+    artist TEXT NOT NULL DEFAULT '',
+    source TEXT DEFAULT '',          -- bangumi / jikan / manual
+    external_id TEXT DEFAULT '',
+    updated_at TEXT NOT NULL,
+    local_path TEXT DEFAULT '',      -- Emby 可播放音频（theme.mp3 / theme-music/*.mp3）
+    audio_source TEXT DEFAULT '',    -- televisiontunes
+    audio_updated_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_media_themes_title ON media_themes(title_id);
+
+-- 命名合规状态缓存：列表搜索时批量接口只按指纹变化的条目重算，
+-- 避免每次输入关键词都把全库目录扫一遍。缓存失效由媒体/分集/季的
+-- updated_at、文件数、数据源 last_scan_at 共同决定。
+CREATE TABLE IF NOT EXISTS media_naming_cache (
+    media_id INTEGER PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    counts TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+-- 剧集缺集比较缓存：列表行状态只需要知道远端是否多出剧集，
+-- 没必要每次搜索都重新拼装全量映射。refresh=true 才强制重算。
+CREATE TABLE IF NOT EXISTS media_tv_compare_cache (
+    media_id INTEGER PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 季集映射决策：算法给出置信度和证据，用户确认/否决的条目持久覆盖自动结果。
+-- status: auto 未处理 / confirmed 已确认 / rejected 已否决（该 TMDB 集不匹配本地集）。
+CREATE TABLE IF NOT EXISTS episode_mapping_overrides (
+    media_id INTEGER NOT NULL,
+    tmdb_season INTEGER NOT NULL,
+    tmdb_episode INTEGER NOT NULL,
+    local_season INTEGER,
+    local_episode INTEGER,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    confidence REAL DEFAULT 0,
+    evidence TEXT DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (media_id, tmdb_season, tmdb_episode)
+);
+CREATE INDEX IF NOT EXISTS idx_episode_mapping_media ON episode_mapping_overrides(media_id);
+
+-- 增量扫描指纹：mtime/size 相同但 inode 变化（复制保留时间戳）也必须重扫。
+CREATE TABLE IF NOT EXISTS scan_file_fingerprints (
+    source_id INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    inode INTEGER NOT NULL DEFAULT 0,
+    mtime REAL NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_scan_fingerprint_source ON scan_file_fingerprints(source_id);
+
 CREATE TABLE IF NOT EXISTS tracks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_id INTEGER NOT NULL,
@@ -254,6 +340,10 @@ CREATE TABLE IF NOT EXISTS tracks (
     cover_path TEXT,
     duration REAL, bitrate INTEGER, sample_rate INTEGER, channels INTEGER,
     scraped INTEGER DEFAULT 0,
+    locked INTEGER DEFAULT 0,
+    locked_at TEXT DEFAULT '',
+    lock_reason TEXT DEFAULT '',
+    complete INTEGER DEFAULT 0,
     updated_at TEXT NOT NULL,
     UNIQUE(source_id, path)
 );
@@ -322,6 +412,9 @@ CREATE TABLE IF NOT EXISTS intake_items (
     plan_json TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL DEFAULT '',
     error TEXT NOT NULL DEFAULT '',
+    media_kind TEXT NOT NULL DEFAULT '',
+    user_kind TEXT NOT NULL DEFAULT '',
+    children_json TEXT NOT NULL DEFAULT '',
     mtime REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -361,6 +454,24 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
     FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_playlist_tracks ON playlist_tracks(playlist_id, position);
+
+-- 媒体列表缓存：相同查询在底层数据指纹未变时直接返回，避免每次切换栏目
+-- 都重新做多组子查询与 poster 探测。任何刮削/扫描/刷新都会改变指纹并自然失效。
+CREATE TABLE IF NOT EXISTS media_list_cache (
+    cache_key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- 数据源级扫描指纹：目录树未变化时整轮扫描直接跳过；显式「更新条目」
+-- 走 media_actions.refresh_title，不受此缓存影响。
+CREATE TABLE IF NOT EXISTS scan_source_cache (
+    source_id INTEGER PRIMARY KEY,
+    signature TEXT NOT NULL,
+    result_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -373,11 +484,90 @@ def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     try:
         yield conn
         conn.commit()
     finally:
         conn.close()
+
+
+CATEGORY_DIR_MAP = {
+    "电影": "movie", "电视剧": "tv", "动漫": "anime",
+    "剧场版动画": "anime_movie", "音乐": "music", "节目": "tv",
+}
+
+
+def _is_download_source(path: str, name: str) -> bool:
+    parts = [p.lower() for p in Path(path).parts]
+    return any("download" in p for p in parts) or "download" in str(name or "").lower()
+
+
+def _backfill_media_roots(conn):
+    """幂等迁移：根据路径前缀把既有 sources 挂到 media_roots，并标记下载源。
+
+    - 路径含 download 段 → role='download'
+    - 其余 source 按其 /Volumes/<name>（或父目录）归并成 media_roots，回填 root_id/category。
+    """
+    rows = [dict(r) for r in conn.execute(
+        "SELECT id, path, name, media_type, role, category FROM sources").fetchall()]
+    if not rows:
+        return
+
+    download_sources, library_sources = [], []
+    for s in rows:
+        # media_roots 已经明确登记过的下载源（含「待整理」staging）不要重新归类，
+        # 否则每次启动都会把 staging 的 role/category 冲掉。
+        if (s.get("role") or "") == "download" and (s.get("category") or ""):
+            continue
+        if _is_download_source(s["path"], s["name"]):
+            download_sources.append(s)
+            category = CATEGORY_DIR_MAP.get(Path(s["path"]).name, "")
+            conn.execute(
+                "UPDATE sources SET role='download', category=? WHERE id=?",
+                (category, s["id"]),
+            )
+        else:
+            library_sources.append(s)
+
+    # 按根目录归并 library 源
+    roots: dict[str, list[dict]] = {}
+    for s in library_sources:
+        parts = Path(s["path"]).parts
+        if len(parts) >= 3 and parts[1] == "Volumes":
+            root = str(Path(*parts[:3]))
+        else:
+            root = str(Path(s["path"]).parent)
+        roots.setdefault(root, []).append(s)
+
+    for root, srcs in roots.items():
+        row = conn.execute("SELECT id FROM media_roots WHERE path=?", (root,)).fetchone()
+        if row:
+            root_id = row["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO media_roots(path, name, created_at) VALUES(?,?,?)",
+                (root, Path(root).name, now()),
+            )
+            root_id = cur.lastrowid
+        for s in srcs:
+            category = CATEGORY_DIR_MAP.get(Path(s["path"]).name, s["media_type"])
+            conn.execute(
+                "UPDATE sources SET root_id=?, role='library', category=? WHERE id=?",
+                (root_id, category, s["id"]),
+            )
+
+    # 记录根目录下的下载暂存目录（冗余，实际以 sources 为准）。
+    for s in download_sources:
+        path = Path(s["path"])
+        parts = path.parts
+        if len(parts) >= 3 and parts[1] == "Volumes":
+            root = str(Path(*parts[:3]))
+            dl = next((p for p in path.parents if "download" in p.name.lower()), path.parent)
+            conn.execute(
+                "UPDATE media_roots SET download_dir=? WHERE path=? AND download_dir=''",
+                (str(dl), root),
+            )
 
 
 def init_db():
@@ -392,6 +582,15 @@ def init_db():
         tcols = {row[1] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()}
         if "scraped" not in tcols:
             conn.execute("ALTER TABLE tracks ADD COLUMN scraped INTEGER DEFAULT 0")
+        for col in ("locked", "locked_at", "lock_reason", "complete"):
+            if col not in tcols:
+                ddl = {
+                    "locked": "INTEGER DEFAULT 0",
+                    "locked_at": "TEXT DEFAULT ''",
+                    "lock_reason": "TEXT DEFAULT ''",
+                    "complete": "INTEGER DEFAULT 0",
+                }[col]
+                conn.execute(f"ALTER TABLE tracks ADD COLUMN {col} {ddl}")
         # 影视扩展：旧数据源默认视为音乐目录，保证升级后音乐库行为不变。
         scols = {row[1] for row in conn.execute("PRAGMA table_info(sources)").fetchall()}
         if "media_type" not in scols:
@@ -405,6 +604,12 @@ def init_db():
             conn.execute("ALTER TABLE sources ADD COLUMN is_cloud INTEGER DEFAULT 0")
         if "cloud_auto" not in scols:
             conn.execute("ALTER TABLE sources ADD COLUMN cloud_auto INTEGER DEFAULT 0")
+        if "root_id" not in scols:
+            conn.execute("ALTER TABLE sources ADD COLUMN root_id INTEGER DEFAULT 0")
+        if "role" not in scols:
+            conn.execute("ALTER TABLE sources ADD COLUMN role TEXT DEFAULT 'library'")
+        if "category" not in scols:
+            conn.execute("ALTER TABLE sources ADD COLUMN category TEXT DEFAULT ''")
         # M2 影视刮削字段：旧库补齐，新库由 SCHEMA 直接创建。
         mcols = {row[1] for row in conn.execute("PRAGMA table_info(media_titles)").fetchall()}
         for col, ddl in (
@@ -417,6 +622,11 @@ def init_db():
             ("imdb_votes", "INTEGER DEFAULT 0"),
             ("rotten_tomatoes", "INTEGER DEFAULT 0"),
             ("metacritic", "INTEGER DEFAULT 0"),
+            # 条目级锁（与字段级 field_locks 并存）
+            ("locked", "INTEGER DEFAULT 0"),
+            ("locked_at", "TEXT DEFAULT ''"),
+            ("lock_reason", "TEXT DEFAULT ''"),
+            ("complete", "INTEGER DEFAULT 0"),
         ):
             if col not in mcols:
                 conn.execute(f"ALTER TABLE media_titles ADD COLUMN {col} {ddl}")
@@ -424,6 +634,11 @@ def init_db():
         ccols = {row[1] for row in conn.execute("PRAGMA table_info(media_credits)").fetchall()}
         if "profile_path" not in ccols:
             conn.execute("ALTER TABLE media_credits ADD COLUMN profile_path TEXT DEFAULT ''")
+        # 主题曲音频：Emby 播放的 theme.mp3 路径与来源/时间；旧库补齐保证升级不报错。
+        theme_cols = {row[1] for row in conn.execute("PRAGMA table_info(media_themes)").fetchall()}
+        for col in ("local_path", "audio_source", "audio_updated_at"):
+            if col not in theme_cols:
+                conn.execute(f"ALTER TABLE media_themes ADD COLUMN {col} TEXT DEFAULT ''")
         # 下载整理条目关联的影视库条目：从候选进入刮削界面后回填。
         icols = {row[1] for row in conn.execute("PRAGMA table_info(intake_items)").fetchall()}
         if "media_id" not in icols:
@@ -437,6 +652,12 @@ def init_db():
             conn.execute("ALTER TABLE intake_items ADD COLUMN stage TEXT NOT NULL DEFAULT ''")
         if "plan_json" not in icols:
             conn.execute("ALTER TABLE intake_items ADD COLUMN plan_json TEXT NOT NULL DEFAULT ''")
+        if "media_kind" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN media_kind TEXT NOT NULL DEFAULT ''")
+        if "user_kind" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN user_kind TEXT NOT NULL DEFAULT ''")
+        if "children_json" not in icols:
+            conn.execute("ALTER TABLE intake_items ADD COLUMN children_json TEXT NOT NULL DEFAULT ''")
         # 视频位深：旧库补齐（扫描时由 ffprobe 或文件名推断写入）。
         for table in ("movie_files", "tv_episodes"):
             tcols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -446,6 +667,10 @@ def init_db():
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN stream_subtitle_count INTEGER DEFAULT 0")
             if "stream_info" not in tcols:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN stream_info TEXT DEFAULT ''")
+        # 引用新增列的索引必须在 ALTER 之后建，否则旧库 executescript 阶段会报「no such column」。
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_media_titles_locked ON media_titles(media_type, locked)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sources_root ON sources(root_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_intake_kind ON intake_items(media_kind, status)")
         for key, value in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (key, value)
@@ -488,6 +713,8 @@ def init_db():
                 "poster,fanart",
             ),
         )
+        # 媒体库根目录回填（幂等）：依赖 sources 增列完成后执行。
+        _backfill_media_roots(conn)
 
 
 def get_settings():

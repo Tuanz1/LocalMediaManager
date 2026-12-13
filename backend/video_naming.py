@@ -19,10 +19,17 @@ import os
 import re
 from pathlib import Path
 
-from config import VIDEO_EXTENSIONS
-from db import connect, row_to_dict
+from config import (
+    JUNK_FILE_NAMES as JUNK_NAMES,
+    JUNK_FILE_SUFFIXES as JUNK_SUFFIX,
+    VIDEO_EXTENSIONS,
+    is_junk_file_name,
+    is_system_junk_file_name,
+)
+from db import connect, get_settings, row_to_dict
 from file_ops import trash_paths
 from path_guard import within
+from subtitle_lang import detect as detect_subtitle_language, language_tag, subtitle_flags
 from video_scanner import is_disc_extras_dir
 
 INVALID_CHARS = re.compile(r'[\\/:*?"<>|]')
@@ -34,10 +41,15 @@ COLLECTION_DIR_RE = re.compile(
     re.I,
 )
 YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+# 字幕后缀里的标记段：语言码（zh-Hans / zh-CN / eng / sc）与常见版本标记。
+# 旧写法只允许 2-3 个字母，导致 `.zh-Hans.ass` 这种 Emby 标准后缀根本匹配不上，
+# 整理时字幕会被当成「认不出」而留在原处。
+_SUB_TAIL_SEG = (r"(?:[A-Za-z]{2,4}(?:[-_][A-Za-z]{2,4})?|forced|foreign|default|defalut|defualt|sdh"
+                 r"|简体|繁体|繁體|简中|繁中|中文|中字|中文字幕)")
 SIDECAR_TAIL_RE = re.compile(
     r"^(?:-(?:thumb|poster|cover|fanart|landscape|banner|logo|clearlogo|disc|cdart))?"
-    r"\.(?:[A-Za-z]{2,3}(?:[-_][A-Za-z]{2,3})?\.)?"
-    r"(?:nfo|srt|ass|ssa|sub|idx|vtt|sup|jpg|jpeg|png|webp|tbn)$",
+    rf"(?:\.{_SUB_TAIL_SEG})*"
+    r"\.(?:nfo|srt|ass|ssa|sub|idx|vtt|sup|jpg|jpeg|png|webp|tbn)$",
     re.I,
 )
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".tbn"}
@@ -47,12 +59,8 @@ SIDECAR_EXT = {
     ".jpg", ".jpeg", ".png", ".webp",
 }
 
-# 垃圾文件：下载残留、系统缓存、快捷方式等，可以直接删除
-JUNK_NAMES = {".ds_store", "thumbs.db", "ehthumbs.db", "desktop.ini", "icon\r"}
-JUNK_SUFFIX = {
-    ".tmp", ".part", ".partial", ".crdownload", ".downloading", ".!qb",
-    ".url", ".webloc", ".lnk", ".torrent", ".db", ".ini", ".sfv", ".md5",
-}
+# 垃圾文件：下载残留、系统缓存、快捷方式等，可以直接删除。
+# 统一使用 config.is_junk_file_name，避免各扫描入口规则不一致。
 # 只在「没有任何视频」的目录里才算无效的说明文件（发布页、简介等）
 LOOSE_DOC_SUFFIX = {".txt", ".html", ".htm"}
 
@@ -103,15 +111,29 @@ def clean_title(value):
     return text
 
 
-def folder_name(title, year):
+def folder_name(title, year, ids=None):
     name = sanitize_name(title) or "未命名"
     year = str(year or "").strip()
     if YEAR_RE.match(year):
-        return f"{name} ({year})"
-    # 已带年份括号的标题不要重复追加
-    if re.search(r"\(\s*(?:19|20)\d{2}\s*\)\s*$", name):
-        return name
-    return name
+        base = f"{name} ({year})"
+    elif re.search(r"\(\s*(?:19|20)\d{2}\s*\)\s*$", name):
+        base = name
+    else:
+        base = name
+    # Emby/Jellyfin 都支持目录名里的 Provider ID；写进去后重新扫描不会
+    # 因为同名重拍片或译名近似而配错。已有 ID 标签时不重复追加。
+    if re.search(r"\[(?:tmdb|imdb|tvdb)id[-=]", base, re.I):
+        return base
+    ids = ids or {}
+    if str(get_settings().get("video_folder_provider_id", "1")) == "0":
+        return base
+    tmdb_id = re.sub(r"[^A-Za-z0-9]", "", str(ids.get("tmdb_id") or ""))
+    imdb_id = re.sub(r"[^A-Za-z0-9]", "", str(ids.get("imdb_id") or ""))
+    if tmdb_id:
+        return f"{base} [tmdbid-{tmdb_id}]"
+    if imdb_id:
+        return f"{base} [imdbid-{imdb_id}]"
+    return base
 
 
 def season_dir_name(season_number):
@@ -215,6 +237,69 @@ def _bare_episode(name):
     return None
 
 
+def _video_episode_number(name, season):
+    """视频名可能是 [01] 原文件名，也可能是已规范化的 S01E01；统一取集号。"""
+    # SxxEyy 是权威集号，必须先于 [xx] 提取，否则标题里的 (27) 会被误认成第27集。
+    match = EPISODE_TOKEN_RE.search(name or "")
+    if match and int(match.group(1)) == int(season or 0):
+        return int(match.group(2))
+    return _bare_episode(name)
+
+
+_SPECIAL_HINT_RE = re.compile(
+    r"kanketsu|kanketsu-hen|ova|特别篇|特別篇|特典|specials?|sp[\s._-]*\d", re.I)
+
+
+def _special_hint(name) -> bool:
+    """区分 OVA/总集篇/特别篇字幕与正片字幕，避免同号串集。"""
+    return bool(_SPECIAL_HINT_RE.search(name or ""))
+
+
+def _subtitle_target_name(path: Path, base_stem: str) -> str:
+    """Emby 可识别的外挂字幕名：视频名 + 语言码 + 可选标记 + 扩展名。"""
+    ext = path.suffix.lower()
+    if ext not in {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup"}:
+        return f"{base_stem}{ext}"
+    label = detect_subtitle_language(path, name=path.name)
+    tag = language_tag(label)
+    flags = subtitle_flags(path.name)
+    # 已带语言码时不重复追加（例如手动改过名的字幕）
+    if tag and not re.search(rf"\.{re.escape(tag)}(?=[._]|$)", base_stem, re.I):
+        base_stem = f"{base_stem}.{tag}"
+    if flags and not base_stem.casefold().endswith(flags.casefold()):
+        base_stem = f"{base_stem}{flags}"
+    return f"{base_stem}{ext}"
+
+
+# 字幕后缀里允许出现的「非语言」标记；只有这些标记时才会补语言码
+_SUB_TAIL_FLAGS = {"default", "defalut", "defualt", "forced", "foreign", "sdh", "强制", "听障"}
+# 只带中文语言词、没有标准语言码的后缀（.简体.ass）也要换成 Emby 认的 zh-Hans
+_SUB_TAIL_LANG_HINTS = {"简体", "繁体", "繁體", "简中", "繁中", "中文", "中字", "中文字幕"}
+
+
+def _localized_sub_tail(path: Path, tail: str) -> str:
+    """字幕后缀缺语言码时补上：``xx.defalut.ass`` → ``xx.zh-Hans.default.ass``。
+
+    只处理「除扩展名外只剩 default/forced/sdh 等已知标记」的字幕；已经带语言码
+    （``.zh-Hans``）或自定义标记（``.commentary``）的原样保留，避免丢信息。
+    ``detect`` 只看后缀本身，避免片名里的「英文/中文」被当成语言标记。
+    """
+    ext = path.suffix.lower()
+    if ext not in {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup"}:
+        return tail
+    if not tail or not tail.lower().endswith(ext):
+        return tail
+    body = tail[: -len(ext)]
+    tokens = [t for t in re.split(r"[._\-\s]+", body) if t]
+    if any(t.casefold() not in (_SUB_TAIL_FLAGS | _SUB_TAIL_LANG_HINTS) for t in tokens):
+        return tail
+    name = Path(f"x{tail}").name
+    tag = language_tag(detect_subtitle_language(path, name=name))
+    if not tag:
+        return tail
+    return f".{tag}{subtitle_flags(name)}{ext}"
+
+
 def _sidecar_tail(name, stem):
     """name 若属于该视频前缀，返回扩展名部分（含语言/thumb 标记），否则 None。"""
     if not stem or not name.startswith(stem):
@@ -247,10 +332,11 @@ def _iter_sidecar_files(dirs, depth=2):
                 continue
             for path in entries:
                 if path.is_dir():
-                    if level < depth and not path.name.startswith(".") and \
+                    if level < depth and not is_junk_file_name(path.name) and \
                             path.name.lower() not in ("extras", "specials", "封面", "海报"):
                         stack.append((path, level + 1))
-                elif path.is_file() and path.suffix.lower() in SIDECAR_EXT:
+                elif path.is_file() and not is_junk_file_name(path.name) and \
+                        path.suffix.lower() in SIDECAR_EXT:
                     yield path
 
 
@@ -272,6 +358,12 @@ def _plan_tv_sidecars(files, season_dirs, show_dir):
     items = []
     used_sources = set()
     used_targets = set()
+    subtitle_exts = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup"}
+    subtitle_entries = [p for p in entries if p.suffix.lower() in subtitle_exts]
+
+    def has_special_subtitle(number: int) -> bool:
+        return any(_bare_episode(p.stem) == number and _special_hint(p.name)
+                   for p in subtitle_entries)
 
     for row in files:
         if row.get("unknown") or not row.get("episode"):
@@ -285,7 +377,7 @@ def _plan_tv_sidecars(files, season_dirs, show_dir):
         old = Path(row["path"])
         old_stem, new_stem = old.stem, Path(row["new_name"]).stem
         token = _episode_token_re(season, episode)
-        video_bare = _bare_episode(old_stem)
+        video_bare = _video_episode_number(old_stem, season)
 
         for path in entries:
             if str(path) in used_sources:
@@ -293,23 +385,32 @@ def _plan_tv_sidecars(files, season_dirs, show_dir):
             name = path.name
             old_tail = _sidecar_tail(name, old_stem)
             new_tail = _sidecar_tail(name, new_stem)
-            bare_match = (video_bare is not None and
-                          path.suffix.lower() in {".srt", ".ass", ".ssa", ".sub", ".vtt", ".sup"} and
+            is_subtitle = path.suffix.lower() in subtitle_exts
+            bare_match = (video_bare is not None and is_subtitle and
                           _bare_episode(path.stem) == video_bare)
+            if bare_match:
+                # ReLIFE 这类同号 OVA/正片：正片只认无 OVA 标记的字幕，
+                # 特别篇优先认 OVA/Kanketsu-hen 标记的字幕，避免串到同一集号。
+                if season > 0 and _special_hint(name):
+                    continue
+                if season == 0 and not _special_hint(name) and has_special_subtitle(video_bare):
+                    continue
             if old_tail is not None and old_stem != new_stem:
-                # 旧前缀的附属文件跟着视频改名为新前缀
-                target_name = new_stem + old_tail
+                # 旧前缀的附属文件跟着视频改名为新前缀；字幕缺语言码时补上
+                target_name = new_stem + _localized_sub_tail(path, old_tail)
             elif old_tail is not None or new_tail is not None:
                 target_name = name
             elif bare_match:
                 # 外挂字幕由不同压制组制作、文件名 stem 与视频完全不同，
-                # 只能按 [01] 裸集号配对（如 [UHA-WINGS][Grand Blue][01].sc.ass）
-                target_name = new_stem + path.suffix
+                # 只能按 [01] 裸集号配对（如 [DBD-Raws][ReLIFE][01].scjp.ass）
+                target_name = _subtitle_target_name(path, new_stem)
             elif token.search(name):
                 # 刮削写入的 SxxExx 剧照 / Emby 命名的 nfo
                 if path.suffix.lower() in IMAGE_EXT:
                     # Emby 只认「{视频文件名}-thumb.jpg」：剧照必须与视频同名
                     target_name = new_stem + "-thumb" + path.suffix
+                elif is_subtitle:
+                    target_name = _subtitle_target_name(path, new_stem)
                 else:
                     target_name = name
             else:
@@ -348,10 +449,12 @@ def _plan_tv_sidecars(files, season_dirs, show_dir):
 
 def _is_junk_file(path: Path):
     """下载残留 / 系统缓存 / 快捷方式等无效文件。"""
-    name = path.name.lower()
-    if name in JUNK_NAMES or name.startswith("._"):
-        return True
-    return path.suffix.lower() in JUNK_SUFFIX
+    return is_junk_file_name(path.name)
+
+
+def _is_silent_system_file(path: Path) -> bool:
+    """系统缓存文件：整理时完全忽略，既不搬动也不提示删除。"""
+    return is_system_junk_file_name(path.name)
 
 
 def _plan_tv_cleanup(episodes, show_dir, claimed=None, merge_dirs=None):
@@ -458,6 +561,8 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None, merge_dirs=None):
         if current == root:
             # 剧集根目录只清垃圾文件与孤儿图片，不搬文件、不删目录
             for path in files:
+                if _is_silent_system_file(path):
+                    continue
                 if _is_junk_file(path):
                     items.append(junk_item(path, "系统缓存/下载残留，无用"))
                     continue
@@ -486,7 +591,7 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None, merge_dirs=None):
                     items.append(junk_item(
                         path, f"分集目录里已有对应剧照（{dup.name}），此文件为重复残留"))
             continue
-        if current.name.startswith("."):
+        if is_junk_file_name(current.name):
             continue
 
         is_season_dir = bool(SEASON_DIR_RE.match(current.name)
@@ -500,6 +605,8 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None, merge_dirs=None):
             # （在 claimed 里），这里只处理剩下的残留文件——目标名空闲就跟随
             # 移动，撞名则作为冗余删除。全部处理完后旧目录变空、可删除。
             for path in files:
+                if _is_silent_system_file(path):
+                    continue
                 if _norm(path) in claimed:
                     continue
                 if _is_junk_file(path):
@@ -520,6 +627,8 @@ def _plan_tv_cleanup(episodes, show_dir, claimed=None, merge_dirs=None):
             remaining = 0  # 内容将被清空，旧目录随后可删除
         else:
             for path in files:
+                if _is_silent_system_file(path):
+                    continue
                 if _is_junk_file(path):
                     items.append(junk_item(path, "系统缓存/下载残留，无用"))
                     continue
@@ -580,15 +689,18 @@ def _plan_tv(title, episodes):
         SEASON_DIR_RE.match(show_dir.name) or SPECIAL_DIR_RE.match(show_dir.name)
     ):
         show_dir = show_dir.parent
-    show = folder_name(title.get("title"), title.get("year"))
+    show = folder_name(title.get("title"), title.get("year"), title)
     # 分集文件名不带年份：文档示例为 `Glee S01E01.mp4`（年份只在剧集目录上）
     series = sanitize_name(title.get("title")) or "未命名"
     series = re.sub(r"\s*[(（](?:19|20)\d{2}[)）]\s*$", "", series).strip() or series
     source_root = str(title.get("source_path") or "")
-    # 目标剧集目录必须留在数据源内：show_dir.parent 可能上溯到挂载盘根
-    # （例如分集横跨两个来源目录），此时直接锚定回数据源根。
+    # 目标剧集目录始终锚定在数据源根下，避免整季文件原本位于下载包目录时
+    # 在数据源里再嵌一层（例如 anime/尖-帽-Z的-M法-エ房/尖帽子的魔法工房 (2026)）。
+    # 数据源外或无法判定时退回 show_dir.parent，并保持原有边界保护。
     folder_parent = show_dir.parent
-    if source_root and not within(folder_parent, source_root):
+    if source_root and within(show_dir, source_root):
+        folder_parent = Path(source_root)
+    elif source_root and not within(folder_parent, source_root):
         folder_parent = Path(source_root)
     folder_target = folder_parent / show
 
@@ -624,7 +736,7 @@ def _plan_tv(title, episodes):
     items = []
     if blocked and not out_of_source:
         warnings.append("分集直接位于数据源根目录，未重命名剧集目录；建议为每部剧单独建目录")
-    elif not blocked and show_dir.name != folder_target.name:
+    elif not blocked and _norm(str(show_dir)) != _norm(str(folder_target)):
         items.append({
             "kind": "folder",
             "label": "剧集目录",
@@ -779,7 +891,7 @@ def _plan_movie(title, files):
     if not files:
         return {"title": title, "items": [], "files": [], "show_dir": "",
                 "folder_target": "", "season_dirs": {}, "warnings": ["没有视频文件"]}
-    show = folder_name(clean_title(title.get("title")), title.get("year"))
+    show = folder_name(clean_title(title.get("title")), title.get("year"), title)
     parents = sorted({str(Path(f["path"]).parent) for f in files})
     single = len(files) == 1
     folder_dir = Path(parents[0]) if len(parents) == 1 else None
@@ -846,6 +958,8 @@ def _plan_movie(title, files):
             except OSError:
                 entries = []
             for entry in entries:
+                if _is_silent_system_file(entry):
+                    continue
                 if entry.is_dir() or entry.suffix.lower() in VIDEO_EXTENSIONS:
                     continue
                 if _norm(entry) in referenced:
@@ -916,6 +1030,7 @@ def _plan_movie(title, files):
                 tail = extra.name[len(old.stem):]
                 if not SIDECAR_TAIL_RE.match(tail):
                     continue
+                tail = _localized_sub_tail(extra, tail)
                 sidecar_target = folder_target / (Path(new_name).stem + tail)
                 # 共享目录里另一部电影已就位时，本部附属文件可能恰好已在目标位置：
                 # 不能生成 current==target 的幽灵项，否则 check 说要整理、apply 又说无需整理。
@@ -943,6 +1058,8 @@ def _plan_movie(title, files):
             entries = []
         rest, junk_entries = [], []
         for entry in entries:
+            if _is_silent_system_file(entry):
+                continue
             if _norm(entry) in moving:
                 continue
             if entry.is_file() and _is_junk_file(entry):
@@ -971,6 +1088,13 @@ def _plan_movie(title, files):
 
 def build_plan(media_id):
     title, files = _load(media_id)
+    if title.get("locked"):
+        # 已锁定条目不进整理计划，避免「整理全库」破坏已整理好的资源。
+        return {
+            "title": title, "items": [], "files": [],
+            "show_dir": "", "folder_target": "", "season_dirs": {},
+            "warnings": ["已锁定，跳过整理"], "reason": "已锁定",
+        }
     plan = _plan_movie(title, files) if title.get("media_type") == "movie" else _plan_tv(title, files)
     # 最后一道边界：任何越出数据源的操作都不允许进入预览/执行列表。
     root = title.get("source_path")
@@ -1096,7 +1220,7 @@ def _rename_sidecars(src: Path, dst: Path):
         tail = path.name[len(src.stem):]
         if not SIDECAR_TAIL_RE.match(tail):
             continue
-        target = dst.parent / (dst.stem + tail)
+        target = dst.parent / (dst.stem + _localized_sub_tail(path, tail))
         try:
             _safe_rename(path, target)
             moved.append(str(target))

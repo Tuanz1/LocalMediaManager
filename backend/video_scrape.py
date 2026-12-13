@@ -193,8 +193,9 @@ def score_candidate(local, candidate):
     lang = (local.get("tmdb_language") or get_settings().get("tmdb_language") or "zh-CN")
     origin = cand.get("origin_country") or []
     orig_lang = cand.get("original_language") or ""
+    zh_circle = lang.startswith("zh") and any(c in ("CN", "HK", "TW", "SG") for c in origin)
     region_pts = 0
-    if lang.startswith("zh") and any(c in ("CN", "HK", "TW", "SG") for c in origin):
+    if zh_circle:
         region_pts = 15
         reasons.append("地区命中中文圈")
     elif orig_lang:
@@ -219,12 +220,27 @@ def score_candidate(local, candidate):
         score += 5
         reasons.append("含系列信息")
 
-    # A missing year must not make a perfect title match impossible to pass.
-    # Rescale over the dimensions that were actually available (year = 20 pts).
-    if not (ly and cy):
-        ceiling = 70 if local.get("media_type") == "tv" else 65
+    # 按「当前可用维度」的总权重折算到 100：本地新条目通常没有 imdb_id / 季数，
+    # 若仍按固定 100 分封顶，满分会被卡在 75~80。只把真正参与评分的维度计入分母，
+    # 标题完全一致 + 年份一致 + 中文圈地区、且无 IMDb/季数信息时即可拿到 100。
+    ceiling = 45.0                      # 标题必算
+    if ly and cy:
+        ceiling += 20.0                 # 年份可用
+    if zh_circle:
+        ceiling += 15.0                 # 中文圈命中档可达
+    elif orig_lang:
+        ceiling += 10.0                 # 只有原语言档可达
+    # 两者都没有：该维度不计入分母
+    if local.get("imdb_id"):
+        ceiling += 10.0                 # 本地有 IMDb 才可能命中
+    if local.get("media_type") == "tv":
+        if int(local.get("season_count") or 0):
+            ceiling += 10.0
+    elif cand.get("collection_id"):
+        ceiling += 5.0
+    if ceiling < 100:
         score = score * 100.0 / ceiling
-        reasons.append("年份缺失，按可用项折算")
+        reasons.append("按可用维度折算")
     return {"score": round(min(100.0, score), 1), "reasons": " · ".join(reasons)}
 
 
@@ -421,6 +437,34 @@ def _release_group(rel_path):
     return tags[0] if tags else ""
 
 
+def tv_mapping_report(media_id, provider_name="tmdb", external_id=""):
+    """列出每个 TMDB 分集的本地匹配、置信度与人工状态，供用户确认。"""
+    with connect() as conn:
+        media = conn.execute("SELECT * FROM media_titles WHERE id=?", (media_id,)).fetchone()
+        if not media:
+            raise ValueError("影视条目不存在")
+        media = dict(media)
+        local_rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM tv_episodes WHERE title_id=? ORDER BY season_number, episode_number, id",
+            (media_id,),
+        ).fetchall()]
+    settings = get_settings()
+    provider = vp.get_provider(provider_name or "tmdb", settings)
+    if not provider:
+        raise RuntimeError("没有可用的刮削源")
+    ext = external_id or media.get("tmdb_id") or ""
+    detail = provider.detail(str(ext), "tv") if ext else {}
+    from episode_mapping import mapping_report
+    return {
+        "media_id": media_id,
+        "external_id": str(ext),
+        "provider": provider.name,
+        "items": mapping_report(
+            detail, local_rows, media.get("episode_order") or "", media_id, conn
+        ),
+    }
+
+
 def tv_compare(media_id, provider_name="tmdb", external_id=""):
     """Build a 季/集 mapping between local episode files and provider metadata.
 
@@ -482,6 +526,14 @@ def tv_compare(media_id, provider_name="tmdb", external_id=""):
     )
     local_seasoned = any((r.get("season_number") or 0) > 1 for r in local_rows)
 
+    # TMDB 单季 + 本地拆成多季且每季从 E01 重编号（芙莉莲式 S1 28 集 + S2 10 集
+    # 对应 TMDB S1E01-E38）。沿用 episode_mapping 的统一判定，避免比较表把 S2
+    # 全部显示成 local_only、把 TMDB E29-E38 全部显示成缺集。
+    from episode_mapping import restarted_local_index
+    restarted = restarted_local_index(local_rows) if local_seasoned else None
+    if restarted and len([s for s in seasons if s[0] > 0]) != 1:
+        restarted = None
+
     # 原先在每集循环里重复排序季起点表（O(E·S log S)）；这里只排一次。
     sorted_starts = sorted(season_start.items(), key=lambda kv: kv[1], reverse=True)
 
@@ -505,8 +557,11 @@ def tv_compare(media_id, provider_name="tmdb", external_id=""):
             if provider.name == "tmdb" and not (ep.get("air_date") or "").strip():
                 continue
             abs_no = en if tmdb_absolute else season_start.get(sn, 1) + en - 1
-            key = (sn, en) if local_seasoned and not tmdb_absolute else (
-                abs_to_local(sn, abs_no) if local_seasoned else (1, abs_no))
+            if restarted:
+                key = restarted.get(en) or (sn, en)
+            else:
+                key = (sn, en) if local_seasoned and not tmdb_absolute else (
+                    abs_to_local(sn, abs_no) if local_seasoned else (1, abs_no))
             remote[key] = ep
 
     local = {}

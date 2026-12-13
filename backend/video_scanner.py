@@ -8,7 +8,7 @@ import subprocess
 from functools import lru_cache
 from pathlib import Path
 
-from config import FFPROBE_BIN, VIDEO_EXTENSIONS
+from config import FFPROBE_BIN, VIDEO_EXTENSIONS, is_junk_file_name
 from db import connect, get_settings, now
 
 # ffprobe 的 format_name 是容器 MIME 名（matroska,webm / mov,mp4,...），
@@ -41,6 +41,19 @@ EPISODE_ONLY_PATTERNS = (
     # 不能再跟字母（v2 版本标记除外）。
     r"(?:^|[\s._\-\[])(?:Episode|EP?)[ ._-]*(\d{1,4})(?:v\d+)?(?![\dA-Za-z])",
     r"第\s*(\d{1,4})\s*[集话話]",
+)
+
+# 标题后、方括号规格块前的独立集号：
+#   [SAIO-Raws] Tensei Shitara Slime Datta Ken 01 [BD 1920x1080 ...].mkv
+# 动画压制组常把集号直接写在罗马音/英文标题后，紧跟一个纯技术规格方括号。
+# 限制：数字前必须是「至少 3 个连续字母」的标题词（如 Ken 01 / Naruto 1），
+# 数字后必须是空白+方括号或结尾；排除年份/分辨率档位。
+# 用 ≥3 字母而非单个字母，是为了不让「电影A 3.mkv / 电影B 99.mkv」这类
+# 片名带字母后缀的电影合集被误判成剧集（单字母 A/B 也会满足字母前缀）。
+TRAILING_EPISODE = re.compile(
+    r"[A-Za-z]{3,}[ ._-]+(\d{1,4})(?:v\d+)?"
+    r"(?=$|[\s._-]+(?:END|Fin|完)?[\s._-]*[\[\(])",
+    re.I,
 )
 
 # 动画压制组常见写法：[01] / [01v2] / [01-02] 才是集号；
@@ -438,6 +451,16 @@ def parse_video_name(name):
             season, episode = 0, int(match.group(1))
             token_match = match
             episode_source = "bracket"
+    if not episode:
+        # 「Title 01 [BD 1920x1080 …]」：标题后的独立集号，方括号里是规格不是集号。
+        matches = [m for m in TRAILING_EPISODE.finditer(stem)
+                   if int(m.group(1)) not in EPISODE_SKIP_VALUES
+                   and not (1900 <= int(m.group(1)) <= 2099)]
+        if matches:
+            match = matches[-1]
+            season, episode = 0, int(match.group(1))
+            token_match = match
+            episode_source = "trailing"
     if not episode:
         # 「One Piece - 1105 (CR 1920x1080 …)」：破折号后的纯数字是绝对集号，
         # 但 1900-2099 更可能是年份（如 Spider-Man - 2002），必须排除。
@@ -950,8 +973,19 @@ def looks_absolute_numbering(infos):
         if not info.get("episode"):
             continue
         per_season.setdefault(info["season"], []).append(info["episode"])
-    if any(season >= 2 and min(eps) > 1 for season, eps in per_season.items()):
-        return True
+    # 「假季号」必须满足：后一季从「已有的最大集号之后」继续。
+    # 反例：TMDB 把前三季合并成 36 集的 S01，第四季另起 S02 却从第 18 集编号，
+    # 这种 18-24 与 S01 的 18-24 重叠，是真季号（有缺集），不能当绝对编号，
+    # 否则会被 _dedupe_episodes 判成同集重复而丢文件。
+    seasons_sorted = sorted(per_season)
+    for season in seasons_sorted:
+        if season < 2:
+            continue
+        eps = per_season[season]
+        prior_max = max((e for s in seasons_sorted if s < season
+                         for e in per_season[s]), default=0)
+        if min(eps) > 1 and min(eps) > prior_max:
+            return True
 
     # 「[01-12]」这类从 1 开始的区间只是「本季全 12 集」的标注，不是全剧绝对编号。
     # 真正的绝对编号区间往往从中段开始（1109-1114 / 0001-0061 且跨多季）。
@@ -998,12 +1032,14 @@ def _apply_absolute_numbering(items, sizes=None):
         used.add(nxt)
 
 
-def _pick_best_episode_copy(copies):
-    """同一集有多份文件时选一份最优：分辨率 → 中文字幕标记 → 体积。
+def _pick_best_episode_copy(copies, locked_paths=None):
+    """同一集有多份文件时选一份最优：已锁定副本 → 分辨率 → 中文字幕标记 → 体积。
 
     体积只在前两项打平时才用，避免把「低码率但有内嵌中字」的版本换掉；
     中文字幕优先是硬需求（"1109-1114-中字" vs 无字幕高码率版）。
     """
+    locked = locked_paths or set()
+
     def score(item):
         path, info = item
         stat = info.get("_stat")
@@ -1012,12 +1048,13 @@ def _pick_best_episode_copy(copies):
         # 用完整路径会让整包文件都被判成「带中字」而失去区分度。
         local_name = f"{Path(path).parent.name}/{Path(path).stem}"
         has_cn = 1 if _CN_SUB_HINT.search(local_name) else 0
-        return (_RES_RANK.get(info.get("resolution") or "", 0), has_cn, size)
+        is_locked = 1 if str(path) in locked else 0
+        return (is_locked, _RES_RANK.get(info.get("resolution") or "", 0), has_cn, size)
 
     return max(copies, key=score)
 
 
-def _dedupe_episodes(items):
+def _dedupe_episodes(items, locked_paths=None):
     """按 (季, 集) 去重，返回 {被丢弃路径: 保留路径}。"""
     buckets = {}
     for path, info in items:
@@ -1026,7 +1063,7 @@ def _dedupe_episodes(items):
     for copies in buckets.values():
         if len(copies) < 2:
             continue
-        keep_path, _ = _pick_best_episode_copy(copies)
+        keep_path, _ = _pick_best_episode_copy(copies, locked_paths)
         for path, _ in copies:
             if path != keep_path:
                 dropped[path] = keep_path
@@ -1089,7 +1126,7 @@ def _walk_video_files(root, excludes, min_size, media_type=None):
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
-                    if entry.name.startswith("."):
+                    if is_junk_file_name(entry.name):
                         continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
@@ -1113,6 +1150,22 @@ def _walk_video_files(root, excludes, min_size, media_type=None):
     return [path for path, _ in found], {str(path): st for path, st in found}
 
 
+# 字幕单独放一层子目录（外挂字幕 / Subs）很常见，扫描时也要认
+_SUBTITLE_DIR_HINT = re.compile(r"字幕|subs?|subtitles?|外挂", re.I)
+
+
+def _folder_has_subtitle(directory, exts) -> bool:
+    """子目录里是否有字幕文件（只看一层，避免整库深扫）。"""
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_file() and Path(entry.name).suffix.lower() in exts:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def _dir_artifacts(directory, cache):
     """按目录缓存 nfo / 外挂字幕探测结果。
 
@@ -1123,7 +1176,8 @@ def _dir_artifacts(directory, cache):
     if key in cache:
         return cache[key]
     nfo_stems, has_movie_nfo, has_subtitle = set(), False, False
-    subtitle_exts = {".srt", ".ass", ".ssa", ".sub", ".vtt"}
+    # .sup 是蓝光 PGS 图形字幕，和 .idx/.sub 一样属于外挂字幕
+    subtitle_exts = {".srt", ".ass", ".ssa", ".sub", ".vtt", ".sup"}
     try:
         with os.scandir(key) as entries:
             for entry in entries:
@@ -1136,6 +1190,10 @@ def _dir_artifacts(directory, cache):
                         nfo_stems.add(Path(name).stem)
                 elif suffix in subtitle_exts:
                     has_subtitle = True
+                elif entry.is_dir() and _SUBTITLE_DIR_HINT.search(entry.name):
+                    # 「外挂字幕 / Subs」单独一层的情况很常见，不能因此判成没字幕
+                    if _folder_has_subtitle(entry.path, subtitle_exts):
+                        has_subtitle = True
     except OSError:
         pass
     cache[key] = (nfo_stems, has_movie_nfo, has_subtitle)
@@ -1290,6 +1348,292 @@ def regroup_tv_titles(source_id=None, report=None):
     }
 
 
+def _load_fingerprints(conn, source_id):
+    return {
+        r["path"]: dict(r) for r in conn.execute(
+            "SELECT path,inode,mtime,size FROM scan_file_fingerprints WHERE source_id=?",
+            (source_id,),
+        )
+    }
+
+
+def _fingerprint_matches(fp, stat):
+    """mtime/size 之外再比 inode，识别「保留时间戳的复制/替换」。"""
+    return bool(fp) and int(fp["inode"] or 0) == int(stat.st_ino) \
+        and abs(float(fp["mtime"] or 0) - stat.st_mtime) < 0.001 \
+        and int(fp["size"] or 0) == stat.st_size
+
+
+def _remember_fingerprint(conn, source_id, path_str, stat):
+    conn.execute(
+        "INSERT INTO scan_file_fingerprints(source_id,path,inode,mtime,size) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(source_id,path) DO UPDATE SET inode=excluded.inode,"
+        "mtime=excluded.mtime,size=excluded.size",
+        (source_id, path_str, int(stat.st_ino), stat.st_mtime, stat.st_size),
+    )
+
+
+def _prune_fingerprints(conn, source_id, seen, path_prefix=""):
+    stale = [r["path"] for r in conn.execute(
+        "SELECT path FROM scan_file_fingerprints WHERE source_id=?", (source_id,)
+    ) if r["path"] not in seen and (not path_prefix or r["path"].startswith(path_prefix))]
+    if stale:
+        conn.executemany(
+            "DELETE FROM scan_file_fingerprints WHERE source_id=? AND path=?",
+            [(source_id, path) for path in stale],
+        )
+
+
+def source_tree_signature(root):
+    """Whole-directory fingerprint used to skip an unchanged rescan.
+
+    Includes file names, sizes, mtimes and inodes for every non-junk file, not
+    just video files: adding an NFO/poster/subtitle is a real change and must
+    invalidate the cache. Hidden macOS/Windows cache files are ignored so a
+    Finder visit does not trigger a full library scan.
+    """
+    root = Path(root)
+    digest = hashlib.sha256()
+    if not root.is_dir():
+        return ""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in {".git", "__pycache__", "@eaDir"})
+        for name in sorted(filenames):
+            if is_junk_file_name(name):
+                continue
+            path = Path(dirpath) / name
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            try:
+                rel = str(path.relative_to(root))
+            except ValueError:
+                rel = str(path)
+            digest.update(
+                f"{rel}\0{st.st_mtime_ns}\0{st.st_size}\0{st.st_ino}\n".encode("utf-8", "replace")
+            )
+    return digest.hexdigest()
+
+
+_TMDB_ID_RE = re.compile(
+    r"<id[^>]*\btype\s*=\s*['\"]tmdb['\"][^>]*>\s*(\d+)\s*</id>"
+    r"|<\s*tmdbid\s*>\s*(\d+)\s*<\s*/\s*tmdbid\s*>",
+    re.IGNORECASE,
+)
+
+
+_LOCAL_ART_KIND = {
+    "poster": "poster", "fanart": "fanart", "banner": "banner",
+    "thumb": "other", "landscape": "other", "clearart": "other", "clearlogo": "other",
+}
+_LOCAL_SEASON_POSTER_RE = re.compile(
+    r"^season(?:(\d{2})|-specials)-poster\.(?:jpg|jpeg|png)$", re.IGNORECASE
+)
+_LOCAL_ID_RE = re.compile(r"(?i)<tmdbid>\s*(\d+)|<uniqueid[^>]*\btype=['\"]tmdb['\"][^>]*>\s*(\d+)")
+
+
+def _read_local_nfo(path):
+    """读取 tinyMediaManager/Emby 等软件写出的本地 NFO，只取需要的字段。"""
+    import xml.etree.ElementTree as ET
+
+    info = {}
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError, ValueError):
+        return info
+
+    def text(tag, default=""):
+        node = root.find(tag)
+        return (node.text or "").strip() if node is not None else default
+
+    info["title"] = text("title") or text("originaltitle")
+    info["original_title"] = text("originaltitle")
+    info["year"] = text("year")[:10]
+    info["overview"] = text("plot") or text("outline")
+
+    ids = {name: text(name) for name in ("tmdbid", "imdbid", "tvdbid")}
+    for uid in root.findall("uniqueid"):
+        key = (uid.get("type") or "").lower()
+        if key in ("tmdb", "imdb", "tvdb") and (uid.text or "").strip():
+            if not ids.get(f"{key}id"):
+                ids[f"{key}id"] = uid.text.strip()
+    guide = text("episodeguide")
+    if guide:
+        try:
+            parsed = json.loads(guide)
+            for key in ("tmdb", "imdb", "tvdb"):
+                if parsed.get(key) and not ids.get(f"{key}id"):
+                    ids[f"{key}id"] = str(parsed[key])
+        except (ValueError, TypeError):
+            pass
+    info.update({k: v for k, v in ids.items() if v})
+
+    for rating in root.findall("./ratings/rating"):
+        name = (rating.get("name") or "").lower()
+        value = (rating.findtext("value") or "").strip()
+        if value and name in ("themoviedb", "tmdb", "imdb", "default"):
+            try:
+                info["rating"] = float(value)
+            except ValueError:
+                pass
+            break
+    info["genres"] = [x.text.strip() for x in root.findall("genre") if (x.text or "").strip()]
+    return info
+
+
+def _adopt_local_artifacts(conn, row, title_dir):
+    """把磁盘上已有的海报/NFO 补进库里（只填空值，不覆盖用户自定义内容）。
+
+    返回 (external_id, 是否发现本地产物)。典型场景：资源已被 tinyMediaManager
+    等软件刮削过，但本工具首次扫描只建了文件路径，poster_path 为空、列表显示
+    未刮削。这里在扫描建库阶段就把本地产物认领回来，不需要重新联网刮削。
+    """
+    nfo_path = title_dir / ("tvshow.nfo" if row["media_type"] == "tv" else "movie.nfo")
+    if not nfo_path.is_file():
+        nfo_path = next(
+            (p for p in (title_dir / "tvshow.nfo", title_dir / "movie.nfo") if p.is_file()),
+            None,
+        )
+    info = _read_local_nfo(nfo_path) if nfo_path else {}
+    ext_id = info.get("tmdbid") or info.get("imdbid") or info.get("tvdbid") or ""
+
+    artwork = {}
+    try:
+        candidates = sorted(p for p in title_dir.iterdir() if p.is_file())
+    except OSError:
+        candidates = []
+    for p in candidates:
+        lower = p.name.lower()
+        stem = Path(lower).stem
+        if stem in _LOCAL_ART_KIND:
+            artwork.setdefault(_LOCAL_ART_KIND[stem], p)
+        m = _LOCAL_SEASON_POSTER_RE.match(p.name)
+        if m:
+            season_no = 0 if m.group(1) is None else int(m.group(1))
+            artwork.setdefault(f"season_{season_no}", p)
+
+    if not info and not artwork:
+        return "", False
+
+    sets, params = [], []
+    field_map = {
+        "poster": "poster_path", "fanart": "fanart_path", "banner": "banner_path",
+    }
+    for kind, column in field_map.items():
+        if kind in artwork and not (row.get(column) or ""):
+            sets.append(f"{column}=?")
+            params.append(str(artwork[kind]))
+    for key, column in (
+        ("tmdbid", "tmdb_id"), ("imdbid", "imdb_id"), ("tvdbid", "tvdb_id"),
+        ("original_title", "original_title"), ("year", "year"),
+        ("overview", "overview"), ("title", "title"),
+    ):
+        if info.get(key) and not (row.get(column) or ""):
+            sets.append(f"{column}=?")
+            params.append(info[key])
+    if info.get("rating") and not (row.get("rating") or 0):
+        sets.append("rating=?")
+        params.append(info["rating"])
+    if nfo_path and not (row.get("last_scrape_at") or ""):
+        try:
+            from datetime import datetime
+            modified = datetime.fromtimestamp(nfo_path.stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            modified = now()
+        sets.append("last_scrape_at=?")
+        params.append(modified)
+    if sets:
+        params.append(row["id"])
+        conn.execute(f"UPDATE media_titles SET {','.join(sets)} WHERE id=?", params)
+
+    for kind, p in artwork.items():
+        if kind.startswith("season_"):
+            season_no = int(kind.split("_")[1])
+            conn.execute(
+                "UPDATE tv_seasons SET poster_path=? WHERE title_id=? AND season_number=? "
+                "AND (poster_path='' OR poster_path IS NULL)",
+                (str(p), row["id"], season_no),
+            )
+        image_type = "other" if kind.startswith("season_") else kind
+        exists = conn.execute(
+            "SELECT 1 FROM media_images WHERE owner_type='title' AND owner_id=? "
+            "AND image_type=? AND local_path=?", (row["id"], image_type, str(p)),
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                "INSERT INTO media_images(owner_type,owner_id,image_type,local_path,selected,source_url) "
+                "VALUES('title',?,?,?,1,'local')", (row["id"], image_type, str(p)),
+            )
+    return ext_id, True
+
+
+def repair_scraped_from_artifacts(conn, source_id=None):
+    """Restore scraped flags from on-disk NFOs and local artwork.
+
+    A title can be scraped on disk (tvshow.nfo, poster, episode NFOs) while the
+    DB flag is cleared by an older scan or a duplicated source. Re-reading the
+    NFO is cheap and keeps the list state consistent without a network call.
+    Returns the number of repaired titles.
+    """
+    sql = (
+        "SELECT mt.*, "
+        "(SELECT path FROM movie_files mf WHERE mf.title_id=mt.id ORDER BY mf.id LIMIT 1) AS movie_path, "
+        "(SELECT path FROM tv_episodes te WHERE te.title_id=mt.id ORDER BY te.id LIMIT 1) AS episode_path "
+        "FROM media_titles mt WHERE 1=1"
+    )
+    params = ()
+    if source_id:
+        sql += " AND mt.source_id=?"
+        params = (source_id,)
+    rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    repaired = 0
+    for row in rows:
+        sample = row.get("episode_path") or row.get("movie_path") or ""
+        if not sample:
+            continue
+        path = Path(sample)
+        title_dir = path.parent
+        if row["media_type"] == "tv" and re.match(
+            r"^(season|specials|s\d+|extra)", title_dir.name, re.IGNORECASE
+        ):
+            title_dir = title_dir.parent
+        was_scraped = bool(row.get("scraped"))
+        ext_id, found = _adopt_local_artifacts(conn, row, title_dir)
+        if not found:
+            continue
+
+        # NFO 的外链 ID 是「本机已刮削」的可靠证据；只有海报没有 NFO 时不猜。
+        nfo = title_dir / ("tvshow.nfo" if row["media_type"] == "tv" else "movie.nfo")
+        has_nfo = nfo.is_file() or (title_dir / "movie.nfo").is_file()
+        if not was_scraped:
+            if not ext_id or not has_nfo:
+                continue
+            conn.execute(
+                "UPDATE media_titles SET scraped=1, "
+                "scrape_provider=CASE WHEN scrape_provider='' OR scrape_provider IS NULL "
+                "THEN 'local' ELSE scrape_provider END, updated_at=? WHERE id=?",
+                (now(), row["id"]),
+            )
+            repaired += 1
+
+        if row["media_type"] == "tv":
+            conn.execute("UPDATE tv_seasons SET scraped=1 WHERE title_id=?", (row["id"],))
+            for ep in conn.execute(
+                "SELECT id, path FROM tv_episodes WHERE title_id=? AND scraped=0", (row["id"],)
+            ).fetchall():
+                try:
+                    if Path(ep["path"]).with_suffix(".nfo").is_file():
+                        conn.execute("UPDATE tv_episodes SET scraped=1 WHERE id=?", (ep["id"],))
+                except (OSError, TypeError):
+                    pass
+        else:
+            conn.execute(
+                "UPDATE movie_files SET scraped=1 WHERE title_id=? AND scraped=0", (row["id"],)
+            )
+    return repaired
+
+
 def scan_video_source(source_id, root, report=None, cancelled=None):
     """Scan one movie or TV source. Returns counts and errors."""
     root = Path(root)
@@ -1302,12 +1646,31 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
     min_size = float(source["min_size_mb"] or 0) * 1024 * 1024
     excludes = [x.strip().lower() for x in (source["exclude_patterns"] or "").split(",") if x.strip()]
 
+    signature = source_tree_signature(root)
+    with connect() as conn:
+        repair_scraped_from_artifacts(conn, source_id)
+        cached = conn.execute(
+            "SELECT signature,result_json FROM scan_source_cache WHERE source_id=?", (source_id,)
+        ).fetchone()
+    if cached and cached["signature"] == signature and cached["result_json"]:
+        try:
+            result = json.loads(cached["result_json"])
+        except (ValueError, TypeError):
+            result = {}
+        if report:
+            report(done=int(result.get("total") or 0), message="目录未变更，跳过扫描")
+        return {
+            **result, "skipped": True, "unchanged": int(result.get("total") or 0),
+            "errors": result.get("errors", []),
+        }
+
     files, stats = _walk_video_files(root, excludes, min_size, media_type)
 
     total = len(files)
     added = updated = removed = 0
     errors = []
     seen = set()
+    remember = []  # 本轮确认未变的文件，循环结束后一次性落库，避免逐文件开连接
     interrupted = False
 
     remote_fs = remote_fs_type(root)
@@ -1344,8 +1707,13 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
 
         # 同一集存在多份文件（如正片 + 字幕组版本）时只保留画质最好的一份；
         # 其余记入 duplicate_files 供人工确认，不删任何文件。
+        locked_paths = set()
+        with connect() as conn:
+            locked_paths = {r["path"] for r in conn.execute(
+                "SELECT te.path FROM tv_episodes te JOIN media_titles mt ON te.title_id=mt.id "
+                "WHERE mt.locked=1 AND mt.source_id=?", (source_id,)).fetchall()}
         for key, items in shows.items():
-            for dropped, kept in _dedupe_episodes(items).items():
+            for dropped, kept in _dedupe_episodes(items, locked_paths).items():
                 tv_duplicates[dropped] = kept
 
     dir_cache = {}
@@ -1364,6 +1732,7 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                 "SELECT id,path,mtime,size,title_id,season_number,episode_number,title,scraped "
                 "FROM tv_episodes WHERE source_id=?", (source_id,)
             )}
+        fingerprints = _load_fingerprints(conn, source_id)
 
     for index, path in enumerate(files, 1):
         if cancelled and cancelled():
@@ -1383,6 +1752,7 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
             stat = stats.get(path_str) or path.stat()
             seen.add(path_str)
             old = existing.get(path_str)
+            fingerprint = fingerprints.get(path_str)
             if old and abs(old["mtime"] - stat.st_mtime) < 0.001 and old["size"] == stat.st_size:
                 info = tv_meta.get(path_str)
                 unchanged = True
@@ -1395,9 +1765,15 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                         and title_keys.get(old.get("title_id")) == current_key
                     )
                 if unchanged:
-                    if report:
-                        report(done=index, message=f"扫描 {index}/{total}")
-                    continue
+                    # 首次见到该文件时补记指纹；已有指纹则必须 inode 也一致才跳过。
+                    if fingerprint and not _fingerprint_matches(fingerprint, stat):
+                        unchanged = False
+                    else:
+                        remember.append((path_str, stat))
+                    if unchanged:
+                        if report:
+                            report(done=index, message=f"扫描 {index}/{total}")
+                        continue
 
             parsed = parse_video_name(path.name)
             probe = probe_video(path) if probe_enabled else {}
@@ -1502,6 +1878,7 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                             values,
                         )
                         added += 1
+            remember.append((path_str, stat))
         except Exception as exc:
             errors.append(f"{path}: {exc}")
         if report:
@@ -1518,7 +1895,10 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                     "UPDATE media_titles SET file_count=(SELECT COUNT(*) FROM movie_files WHERE title_id=media_titles.id) "
                     "WHERE media_type='movie' AND source_id=?", (source_id,)
                 )
-                conn.execute("DELETE FROM media_titles WHERE media_type='movie' AND source_id=? AND file_count=0", (source_id,))
+                # 已锁定条目在扫描删除阶段跳过：不删记录、不删文件。
+                conn.execute(
+                    "DELETE FROM media_titles WHERE media_type='movie' AND source_id=? AND file_count=0 AND locked=0",
+                    (source_id,))
             else:
                 stale = [r["id"] for r in conn.execute("SELECT id,path FROM tv_episodes WHERE source_id=?", (source_id,)) if r["path"] not in seen]
                 if stale:
@@ -1534,7 +1914,10 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                     "episode_count=(SELECT COUNT(*) FROM tv_episodes WHERE title_id=media_titles.id) "
                     "WHERE media_type='tv' AND source_id=?", (source_id,)
                 )
-                conn.execute("DELETE FROM media_titles WHERE media_type='tv' AND source_id=? AND episode_count=0", (source_id,))
+                # 已锁定条目在扫描删除阶段跳过。
+                conn.execute(
+                    "DELETE FROM media_titles WHERE media_type='tv' AND source_id=? AND episode_count=0 AND locked=0",
+                    (source_id,))
                 # 重复集清单：每次扫描重建，文件本身不动
                 conn.execute("DELETE FROM duplicate_files WHERE source_id=?", (source_id,))
                 for dropped, kept in tv_duplicates.items():
@@ -1555,14 +1938,29 @@ def scan_video_source(source_id, root, report=None, cancelled=None):
                             info.get("resolution") or "", now(),
                         ),
                     )
+            for path_str, stat in remember:
+                _remember_fingerprint(conn, source_id, path_str, stat)
+            _prune_fingerprints(conn, source_id, seen)
             conn.execute("UPDATE sources SET last_scan_at=? WHERE id=?", (now(), source_id))
 
-    return {
+    result = {
         "added": added, "updated": updated, "removed": removed,
         "errors": errors, "total": total, "media_type": media_type,
         "duplicates": len(tv_duplicates), "remote_fs": remote_fs,
-        "probe": probe_enabled,
+        "probe": probe_enabled, "unchanged": len(remember),
+        "skipped": False,
     }
+    if not interrupted:
+        # Only a complete pass may populate the cache; a cancelled scan must
+        # not make a half-updated library look current on the next run.
+        with connect() as conn:
+            conn.execute(
+                "INSERT INTO scan_source_cache(source_id,signature,result_json,updated_at) "
+                "VALUES(?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET "
+                "signature=excluded.signature, result_json=excluded.result_json, updated_at=excluded.updated_at",
+                (source_id, signature, json.dumps(result, ensure_ascii=False), now()),
+            )
+    return result
 
 
 def refresh_title_episodes(title_id):
@@ -1590,6 +1988,7 @@ def refresh_title_episodes(title_id):
             "FROM tv_episodes WHERE title_id=?", (title_id,)
         )]
         source_id = title["source_id"]
+        fingerprints = _load_fingerprints(conn, source_id)
 
     # 剧集根目录：用 artwork 的上溯逻辑跳过季目录与集数分区目录，
     # 否则只有一个季时公共父目录会停在 Season 01，补录的新季就扫不到。
@@ -1613,6 +2012,7 @@ def refresh_title_episodes(title_id):
     files, stats = _walk_video_files(show_dir, excludes, min_size, "tv")
     by_path = {r["path"]: r for r in existing}
     dir_cache, seen = {}, set()
+    remember = []
     added = updated = removed = 0
 
     # 先解析该目录下所有剧集文件（目录名优先），供绝对集号/补号使用
@@ -1633,7 +2033,10 @@ def refresh_title_episodes(title_id):
             stat = stats.get(path_str) or path.stat()
             old = by_path.get(path_str)
             if old and abs(old["mtime"] - stat.st_mtime) < 0.001 and old["size"] == stat.st_size:
-                continue  # 未变动
+                fingerprint = fingerprints.get(path_str)
+                if not fingerprint or _fingerprint_matches(fingerprint, stat):
+                    remember.append((path_str, stat))
+                    continue  # 未变动（inode 也一致）
             parsed = parse_video_name(path.name)
             probe = probe_video(path) if probe_enabled else {}
             tech = _technical(parsed, probe, path, stat)
@@ -1685,6 +2088,7 @@ def refresh_title_episodes(title_id):
                         values,
                     )
                     added += 1
+                remember.append((path_str, stat))
         except Exception:
             continue
 
@@ -1704,6 +2108,9 @@ def refresh_title_episodes(title_id):
             "episode_count=(SELECT COUNT(*) FROM tv_episodes WHERE title_id=media_titles.id) WHERE id=?",
             (title_id,),
         )
+        for path_str, stat in remember:
+            _remember_fingerprint(conn, source_id, path_str, stat)
+        _prune_fingerprints(conn, source_id, seen, str(show_dir))
 
     return {"added": added, "updated": updated, "removed": removed,
-            "total": len(files), "show_dir": str(show_dir)}
+            "total": len(files), "show_dir": str(show_dir), "unchanged": len(remember)}

@@ -12,7 +12,10 @@ import video_duplicates
 import video_scrape
 from db import connect, get_settings, now, row_to_dict
 from file_ops import trash_paths
-from video_scanner import _technical, parse_video_name, probe_video, remote_fs_type
+from video_scanner import (
+    _technical, parse_video_name, probe_video, remote_fs_type,
+    repair_scraped_from_artifacts,
+)
 
 VIDEO_EXTS = {".mkv", ".mp4", ".mov", ".avi", ".ts", ".m2ts", ".wmv", ".flv", ".webm", ".m4v"}
 TECH_COLUMNS = (
@@ -110,6 +113,9 @@ def refresh_title(media_id: int, report=None, cancelled=None):
             "UPDATE media_titles SET file_count=?, episode_count=?, updated_at=? WHERE id=?",
             (count, count if media_type == "tv" else title.get("episode_count") or 0, now(), media_id),
         )
+        # 显式更新条目时同时按磁盘 NFO 重建刮削标记；这与「目录无变化跳过」互补：
+        # 不重扫全库，但用户要求更新的这一条一定拿到最新状态。
+        repair_scraped_from_artifacts(conn, title.get("source_id"))
     msg = (f"已更新「{title['title']}」：{updated} 个文件刷新，"
            f"{probed} 个完成 ffprobe 探测" + (f"，新增 {added} 个文件" if added else "")
            + (f"，跳过 {skipped} 个" if skipped else ""))
@@ -226,6 +232,7 @@ def delete_title_media(media_id: int, confirm: str = "", report=None, cancelled=
             conn.execute(
                 f"DELETE FROM {table} WHERE owner_type='title' AND owner_id=?", (media_id,)
             )
+        conn.execute("DELETE FROM media_themes WHERE title_id=?", (media_id,))
         conn.execute("DELETE FROM media_titles WHERE id=?", (media_id,))
     return {"ok": True, "trashed": trashed["deleted"], "path": str(target),
             "errors": [],

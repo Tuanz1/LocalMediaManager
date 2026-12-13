@@ -31,6 +31,8 @@ const PATHS = {
   list: 'M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01',
   scissors: 'M6 7.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Zm0 9a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Zm12-11-9.5 9M18 4l-9.5 9M20 12.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5Z',
   panel: 'M3 4h18v16H3zM9 4v16',
+  lock: 'M7 11V7a5 5 0 0 1 10 0v4M5 11h14v10H5z',
+  unlock: 'M7 11V7a5 5 0 0 1 9.6-2.5M5 11h14v10H5z',
 }
 
 export function Icon({ name, size = 16, stroke = 1.6, className = '' }) {

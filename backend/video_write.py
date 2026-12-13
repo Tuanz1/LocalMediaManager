@@ -103,19 +103,37 @@ def _absolute_offsets(detail):
 
 
 def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
-    """Write season + episode fields for TV titles."""
+    """Write season + episode fields for TV titles.
+
+    季集坐标统一走 episode_mapping.local_key_map：TMDB 单季本地拆季、TMDB
+    绝对编号、本地压单季等情况都折回本地 (季, 集)，不再各自硬编码偏移。
+    """
+    from episode_mapping import build_mapping
+
     updated_seasons = updated_episodes = 0
     row = conn.execute("SELECT episode_order FROM media_titles WHERE id=?", (media_id,)).fetchone()
-    absolute = bool(row and (row["episode_order"] or "") == "absolute")
-    offsets = dict(_absolute_offsets(detail)) if absolute else {}
+    episode_order = (row["episode_order"] or "") if row else ""
+    local_episodes = [
+        {
+            "season_number": r["season_number"], "episode_number": r["episode_number"],
+            "title": r["title"], "air_date": r["air_date"],
+            "runtime": r["runtime"], "duration": r["duration"],
+        }
+        for r in conn.execute(
+            "SELECT season_number,episode_number,title,air_date,runtime,duration FROM tv_episodes "
+            "WHERE title_id=? AND season_number>0 AND episode_number>0",
+            (media_id,),
+        ).fetchall()
+    ]
+    key_map = build_mapping(detail, local_episodes, episode_order, media_id, conn)
     for season in (detail or {}).get("seasons") or []:
         num = season.get("season_number")
         if num is None:
             continue
-        row = conn.execute(
+        srow = conn.execute(
             "SELECT * FROM tv_seasons WHERE title_id=? AND season_number=?", (media_id, num)
         ).fetchone()
-        if row:
+        if srow:
             season_fields = {
                 "title": season.get("name") or "",
                 "overview": season.get("overview") or "",
@@ -125,20 +143,19 @@ def _write_tv_details(conn, media_id, detail, locks, force_keys, settings):
             # for M2 we apply all season fields (episode titles are filename-derived).
             conn.execute(
                 "UPDATE tv_seasons SET title=?,overview=?,air_date=?,scraped=1,updated_at=? WHERE id=?",
-                (season_fields["title"], season_fields["overview"], season_fields["air_date"], now(), row["id"]),
+                (season_fields["title"], season_fields["overview"], season_fields["air_date"], now(), srow["id"]),
             )
             updated_seasons += 1
-        elif not absolute:
-            continue
+        # 不再因为本地没有同名季就跳过分集：续季场景分集可能落在别的本地季
+        # （TMDB 只有 S1、本地 S02 装的是 E26–E50），映射会给出正确的本地坐标。
         for ep in season.get("episodes") or []:
             en = ep.get("episode_number")
             if not en:
                 continue
-            db_season, db_episode = int(num), int(en)
-            if absolute:
-                if int(num) not in offsets:
-                    continue  # 特别篇（第 0 季）不参与绝对编号换算
-                db_season, db_episode = 1, offsets[int(num)] + int(en)
+            target = key_map.get((int(num), int(en)))
+            if not target:
+                continue  # 本地无对应集，保留文件名推导的数据
+            db_season, db_episode = target
             erow = conn.execute(
                 "SELECT id FROM tv_episodes WHERE title_id=? AND season_number=? AND episode_number=?",
                 (media_id, db_season, db_episode),
@@ -279,7 +296,11 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
     want_images = str(options.get("download_images", settings.get("cover_download", "1"))) not in ("0", "False", "false", False)
     want_nfo = str(options.get("generate_nfo", settings.get("generate_nfo", "1"))) not in ("0", "False", "false", False)
     provider = get_provider(options.get("provider") or "tmdb", settings)
-    overwrite = str(settings.get("overwrite_artwork", "0")) == "1"
+    # 手动重新刮削默认覆盖已有海报：否则「重新刮削」会被 overwrite_artwork=0
+    # 静默跳过写入，磁盘上那张错的海报永远换不掉（用户侧表现就是刮削无效）。
+    _overwrite_raw = options.get("overwrite_artwork",
+                                 settings.get("overwrite_artwork", "0"))
+    overwrite = str(_overwrite_raw) not in ("0", "False", "false", "None", "")
     if want_images:
         art_result = video_artwork.save_artwork(
             media_id, media_type, detail, options.get("images"), overwrite, provider
@@ -339,6 +360,48 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
         "scrape_video", f"media:{media_id}", before, write_fields, None,
     )
 
+    # 刮削完成后立即复检完整性：满足条件即加锁，后续扫描/整理/去重跳过。
+    try:
+        from media_lock import refresh_lock
+        refresh_lock(media_id)
+    except Exception:  # noqa: BLE001 加锁失败不影响刮削结果
+        pass
+
+    # 主题曲 best-effort：写在字段/图片/NFO 之后，失败不影响整体成功状态。
+    theme_notes = []
+    try:
+        if media_type in ("tv", "movie") and str(settings.get("video_theme_scrape", "1")) == "1":
+            with connect() as conn:
+                existing = conn.execute(
+                    "SELECT id FROM media_themes WHERE title_id=?", (media_id,)
+                ).fetchall()
+            if not existing or options.get("overwrite_themes"):
+                import video_themes
+                fetched = video_themes.fetch_themes(media, settings)
+                if fetched.get("matched"):
+                    video_themes.store_themes(
+                        media_id, fetched.get("items") or [],
+                        fetched.get("source") or "", fetched.get("external_id") or "",
+                    )
+                    theme_notes.append(f"主题曲 {len(fetched.get('items') or [])} 首")
+                else:
+                    theme_notes.append(f"主题曲未获取：{fetched.get('message') or '无数据'}")
+    except Exception as exc:  # noqa: BLE001 主题曲失败不影响主刮削
+        theme_notes.append(f"主题曲抓取失败：{exc}")
+
+    # 主题曲音频 best-effort：仅当用户开启「刮削后自动下载」时执行。
+    try:
+        if (media_type in ("tv", "movie")
+                and str(settings.get("video_theme_audio_auto", "0")) == "1"):
+            import video_theme_audio
+            audio = video_theme_audio.download_theme_audio(media_id, settings, force=False)
+            if audio.get("downloaded"):
+                theme_notes.append(f"主题曲音频 {audio.get('downloaded')} 首")
+            else:
+                theme_notes.append(f"主题曲音频未下载：{audio.get('message') or '无数据'}")
+    except Exception as exc:  # noqa: BLE001 音频下载失败不影响刮削结果
+        theme_notes.append(f"主题曲音频下载失败：{exc}")
+
     return {
         "ok": True,
         "media_id": media_id,
@@ -349,6 +412,7 @@ def apply_scrape(media_id, incoming, detail=None, options=None):
         "credits_written": credits_written,
         "artwork": art_result,
         "nfo": nfo_written,
+        "notes": theme_notes,
     }
 
 

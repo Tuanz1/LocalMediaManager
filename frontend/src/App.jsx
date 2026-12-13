@@ -1,4 +1,4 @@
-import React, { Fragment, useEffect, useRef, useState } from 'react'
+import React, { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, deleteConfirm } from './api'
 import {
   FIELD_LABELS, Modal, TaskPanel, BatchModal, ScrapeModal, OrganizeModal,
@@ -64,7 +64,7 @@ function CreditTable({ groups }) {
 
 // 单个视频文件的技术详情卡：路径 / 视频 / 音频 / 字幕 分组展示。
 // 字段来自已扫描的 movie_files；未探测到的项显示「-」，不编造数据。
-function FileDetailCard({ f, episodeLabel = '' }) {
+function FileDetailCard({ f, episodeLabel = '', onOpenPath }) {
   const name = f.rel_path?.split('/').pop() || fileKind(f.rel_path)
   const res = String(f.resolution || '')
   const wh = res.match(/(\d{3,4})\s*[x×]\s*(\d{3,4})/)
@@ -87,7 +87,15 @@ function FileDetailCard({ f, episodeLabel = '' }) {
     <div className="file-detail-card">
       <div className="file-detail-title">{episodeLabel || name}</div>
       <div className="file-detail-grid">
-        <span className="fd-k">路径</span><span className="fd-v fd-path">{f.rel_path || f.path || '-'}</span>
+        <span className="fd-k">路径</span>
+        {onOpenPath && (f.path || f.rel_path) ? (
+          <button type="button" className="fd-v fd-path fd-path-link" title="打开所在文件夹"
+            onClick={(e) => { e.stopPropagation(); onOpenPath(f.path || f.rel_path) }}>
+            {f.rel_path || f.path}
+          </button>
+        ) : (
+          <span className="fd-v fd-path">{f.rel_path || f.path || '-'}</span>
+        )}
         <span className="fd-k">添加日期</span><span className="fd-v">{added}</span>
         <span className="fd-k">原文件名</span><span className="fd-v">{name}</span>
       </div>
@@ -155,6 +163,130 @@ function FileDetailCard({ f, episodeLabel = '' }) {
           )}
         </tbody>
       </table>
+    </div>
+  )
+}
+
+// 系列电影海报墙：卡片网格 + 点击海报打开系列详情弹层。
+// 海报缺失时用图标占位，加载中显示同尺寸骨架，避免整块布局跳动。
+function SeriesWall({ data, loading, error, onRetry, onOpenMovie }) {
+  const [activeId, setActiveId] = useState(null)
+  const items = data?.items || []
+  const active = items.find((f) => f.id === activeId) || null
+  const tmdbId = String(active?.tmdb_collection_id || '').trim()
+  const openMovie = (id) => {
+    setActiveId(null)
+    onOpenMovie(id)
+  }
+  return (
+    <div className="series-wall">
+      <div className="series-wall-head">
+        <div className="series-wall-title">
+          <strong>系列电影</strong>
+          <span className="muted small">{data ? `共 ${data.total} 个系列` : '加载中…'}</span>
+        </div>
+        <button type="button" className="btn subtle small-btn" onClick={onRetry} disabled={loading}>
+          {loading ? '刷新中…' : '刷新'}
+        </button>
+      </div>
+      {error ? (
+        <div className="state-block error-state">
+          <span>系列电影加载失败：{error}</span>
+          <button type="button" className="btn subtle small-btn" onClick={onRetry}>重新加载</button>
+        </div>
+      ) : loading && !data ? (
+        <div className="series-grid" aria-busy="true">
+          {Array.from({ length: 12 }, (_, i) => (
+            <div className="series-card series-skeleton" key={`sk-${i}`}>
+              <span className="skeleton series-sk-poster" />
+              <span className="series-card-body">
+                <span className="skeleton sk-title" />
+                <span className="skeleton sk-year" />
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : !items.length ? (
+        <div className="state-block empty-state">
+          <strong>还没有系列电影</strong>
+          <span>刮削带系列信息的电影后会自动归类到这里。</span>
+          <button type="button" className="btn subtle small-btn" onClick={onRetry}>重新加载</button>
+        </div>
+      ) : (
+        <div className="series-grid">
+          {items.map((f) => (
+            <button type="button" key={f.id}
+              className={`series-card${active?.id === f.id ? ' active' : ''}`}
+              onClick={() => setActiveId(f.id)}
+              title={`${f.name} · ${f.movie_count} 部`}>
+              <span className="series-poster">
+                {f.poster_url ? (
+                  <img src={assetUrl(f.poster_url)} alt="" loading="lazy"
+                    onError={(e) => { e.currentTarget.style.display = 'none' }} />
+                ) : (
+                  <span className="series-poster-empty" aria-hidden="true"><Icon name="film" size={24} /></span>
+                )}
+              </span>
+              <span className="series-card-body">
+                <strong>{f.name}</strong>
+                <small>{f.movie_count} 部{f.years ? ` · ${f.years}` : ''}</small>
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {active && (
+        <Modal title={active.name} onClose={() => setActiveId(null)} wide className="series-modal">
+          <div className="series-detail">
+            <div className="series-detail-poster">
+              {active.poster_url ? (
+                <img src={assetUrl(active.poster_url)} alt="" loading="lazy"
+                  onError={(e) => { e.currentTarget.style.display = 'none' }} />
+              ) : (
+                <span className="series-poster-empty" aria-hidden="true"><Icon name="film" size={30} /></span>
+              )}
+            </div>
+            <div className="series-detail-info">
+              <strong>{active.name}</strong>
+              {!!active.original_name && (
+                <span className="series-detail-original">{active.original_name}</span>
+              )}
+              <div className="series-detail-facts">
+                <span>{active.movie_count} 部影片</span>
+                {!!active.years && <span>{active.years} 年</span>}
+                <span>TMDB 合集 {tmdbId || '未关联'}</span>
+              </div>
+              {!!tmdbId && (
+                <a className="btn subtle small-btn series-detail-link"
+                  href={`https://www.themoviedb.org/collection/${encodeURIComponent(tmdbId)}`}
+                  target="_blank" rel="noreferrer">
+                  <Icon name="globe" size={12} />在 TMDB 查看合集
+                </a>
+              )}
+            </div>
+          </div>
+          <div className="series-detail-members-title">
+            <strong>系列电影</strong>
+            <span className="muted small">{active.movie_count} 部</span>
+          </div>
+          <div className="series-members series-member-scroll">
+            {(active.movies || []).map((m) => (
+              <button type="button" className="series-member" key={m.id}
+                onClick={() => openMovie(m.id)} title={`查看《${m.title}》详情`}>
+                <span className="series-member-poster">
+                  {m.poster_url
+                    ? <img src={assetUrl(m.poster_url)} alt="" loading="lazy" />
+                    : <Icon name="film" size={14} />}
+                </span>
+                <span className="series-member-body">
+                  <strong>{m.title}</strong>
+                  <small>{m.year || '年份未知'}</small>
+                </span>
+              </button>
+            ))}
+          </div>
+        </Modal>
+      )}
     </div>
   )
 }
@@ -266,6 +398,17 @@ const trackBadges = (t = {}) => {
   if (Number(t.channels) >= 2) out.push(['立体声', 'audio'])
   return out
 }
+// 歌词三态徽标：缺=无内嵌歌词，残=有但 <100 字符（判不完整），全=完整
+const lyricBadge = (t = {}) => {
+  if (!Number(t.has_lyrics)) {
+    return <span className="lyric-badge missing" title="未内嵌歌词（.lrc 未随音频写入标签）">缺</span>
+  }
+  const len = Number(t.lyric_len || 0)
+  if (len < 100) {
+    return <span className="lyric-badge short" title={`歌词不完整（${len} 字符）`}>残</span>
+  }
+  return <span className="lyric-badge ok" title={`歌词完整（${len} 字符）`}>全</span>
+}
 
 // 第 0 季是 Emby 的 Specials（花絮/特别篇）
 const seasonLabel = (n) => (Number(n) === 0 ? '特别篇' : `第 ${n} 季`)
@@ -320,8 +463,15 @@ function App() {
     } catch (_) { return 'music' }
   })
   const [settings, setSettings] = useState({})
+  // 电影库视图：表格列表 / 系列电影海报墙（海报墙独立取数，不替换列表）
+  const [movieView, setMovieView] = useState('list')
+  const [franchiseData, setFranchiseData] = useState(null)
+  const [franchiseLoading, setFranchiseLoading] = useState(false)
+  const [franchiseError, setFranchiseError] = useState('')
+  const franchiseReqRef = useRef(0)
   const [libStats, setLibStats] = useState(null)  // 音乐库统计（曲目/艺术家/专辑）
-  const [selection, setSelection] = useState({ source_id: '', artist: '', album: '', genre: '', q: '' })
+  const [libHealth, setLibHealth] = useState(null)  // 顶部统计卡聚合（按当前栏目）
+  const [selection, setSelection] = useState({ source_id: '', artist: '', album: '', genre: '', q: '', status: '', locked: '', lyrics: '' })
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE)
   const [sort, setSort] = useState('title')
@@ -339,6 +489,7 @@ function App() {
   const [liveMissingStatus, setLiveMissingStatus] = useState({})
   const [selectedIds, setSelectedIds] = useState([])
   const [detail, setDetail] = useState(null)
+  const [lockError, setLockError] = useState('')  // 加锁失败时后端返回的原因，展示在详情状态行
   // 主导航视图：媒体库 / 下载整理（新整理工作台）
   const [view, setView] = useState('library')
   const [ingestCounts, setIngestCounts] = useState(null)
@@ -373,7 +524,11 @@ function App() {
   const [tvStack, setTvStack] = useState([])  // 季/集详情栈：[]=剧集详情
   const [videoBatchMode, setVideoBatchMode] = useState(false)
   const [organizing, setOrganizing] = useState(false)
-  const [videoDetailTab, setVideoDetailTab] = useState('info')  // info|cast|files|art
+  const [videoDetailTab, setVideoDetailTab] = useState('info')  // info|cast|files|art|themes
+  const [themes, setThemes] = useState(null)        // { items, source, updated_at }
+  const [themesLoading, setThemesLoading] = useState(false)
+  const [themesScraping, setThemesScraping] = useState(false)
+  const [themesAudioBusy, setThemesAudioBusy] = useState(false)
   const [overviewEditing, setOverviewEditing] = useState(false)  // 简介默认只读文本，点击后切换为输入框
 
   // 所有操作结果统一走右下角轻提示：几秒后自动消失，不再用挡住界面的居中浮条。
@@ -394,14 +549,16 @@ function App() {
   }
 
   const loadBase = async () => {
-    const [s, f, cfg, mFilterMovie, mFilterTv, st, ingestCfg] = await Promise.all([
+    const [s, f, cfg, mFilterMovie, mFilterTv, st, ingestCfg, health] = await Promise.all([
       api.sources(), api.filters(), api.settings(),
       api.mediaFilters('movie').catch(() => ({})), api.mediaFilters('tv').catch(() => ({})),
       api.stats().catch(() => null), api.ingestConfig().catch(() => ({ dirs: [] })),
+      api.libraryHealth(mediaTab).catch(() => null),
     ])
     setSources(s); setFilters(f); setSettings(cfg); setLibStats(st)
     setMediaFilters({ movie: mFilterMovie, tv: mFilterTv })
     setIngestDirs(ingestCfg?.dirs || [])
+    setLibHealth(health)
   }
   const listReqRef = useRef(0)
   const loadTracks = async () => {
@@ -410,12 +567,35 @@ function App() {
     const params = Object.fromEntries(Object.entries(selection).filter(([, v]) => v))
     // size=0 让后端一次返回全量，不再分页；保留 sort/order，page 固定 1。
     try {
-      const data = mediaTab === 'music'
+      let data = mediaTab === 'music'
         ? await api.tracks({ ...params, page: 1, size: 0, sort, order })
         : await api.mediaList(mediaTab, { ...params, page: 1, size: 0, sort, order })
+      // 命名状态在一次搜索里只取一次：状态筛选和行状态共用，避免重复请求。
+      let namingStatus = null
+      const getNamingStatus = async () => {
+        if (namingStatus) return namingStatus
+        try { namingStatus = (await api.videoNamingBatch(mediaTab)).status || {} }
+        catch (_) { namingStatus = {} }
+        return namingStatus
+      }
+      // 「未刮削 / 待整理 / 已整理」是列表层面的状态筛选：未刮削直接按 DB 字段，
+      // 待整理按批量命名合规结果（已刮削但目录/文件不符合 Emby 规则）。
+      if (mediaTab !== 'music' && ['unscraped', 'todo', 'done'].includes(params.status)) {
+        let items = data.items || []
+        if (params.status === 'unscraped') {
+          items = items.filter((t) => !Number(t.scraped))
+        } else {
+          const naming = await getNamingStatus()
+          const isTodo = (t) => !Number(t.scraped) || naming[String(t.id)] === false
+          items = params.status === 'todo'
+            ? items.filter(isTodo)
+            : items.filter((t) => !isTodo(t))
+        }
+        data = { ...data, items, total: items.length }
+      }
       if (reqId !== listReqRef.current) return
       setResult(data); setPage(1)
-      loadRowStatuses(data.items || [], mediaTab)
+      loadRowStatuses(data.items || [], mediaTab, namingStatus)
     } catch (e) {
       if (reqId === listReqRef.current) setListError(e.message || '列表加载失败')
       throw e
@@ -424,9 +604,23 @@ function App() {
     }
   }
 
+  // 系列电影海报墙独立取数：只在切到该视图时请求，列表数据仍由 loadTracks 维护。
+  const loadFranchises = async () => {
+    const reqId = ++franchiseReqRef.current
+    setFranchiseLoading(true); setFranchiseError('')
+    try {
+      const data = await api.mediaFranchises({ page: 1, size: 0, sort: 'name', order: 'asc' })
+      if (reqId === franchiseReqRef.current) setFranchiseData(data)
+    } catch (e) {
+      if (reqId === franchiseReqRef.current) setFranchiseError(e.message || '系列电影加载失败')
+    } finally {
+      if (reqId === franchiseReqRef.current) setFranchiseLoading(false)
+    }
+  }
+
   // 列表行状态色：未刮削判红；命名合规状态一次批量取回（原先逐条请求数百次，
   // 切换栏目时会打满后端并拖慢随后打开的详情）。剧集缺集检测仍分批，避免过载。
-  const loadRowStatuses = async (items, tab) => {
+  const loadRowStatuses = async (items, tab, prefetchedNaming = null) => {
     if (tab === 'music') return
     const reqId = ++rowStatusReqRef.current
     const candidates = items.filter((t) => t.scraped)
@@ -441,12 +635,14 @@ function App() {
       )).catch(() => {})
     }
 
-    // 一次请求拿到全部条目的命名合规状态
-    let naming = {}
-    try {
-      const res = await api.videoNamingBatch(tab)
-      naming = res.status || {}
-    } catch (_) { /* 批量失败：命名状态留空，按合规处理 */ }
+    // 一次请求拿到全部条目的命名合规状态；状态筛选已取过就直接复用。
+    let naming = prefetchedNaming
+    if (!naming) {
+      try {
+        const res = await api.videoNamingBatch(tab)
+        naming = res.status || {}
+      } catch (_) { /* 批量失败：命名状态留空，按合规处理 */ }
+    }
     const next = {}
     candidates.forEach((t) => { next[t.id] = naming[String(t.id)] === false ? 'yellow' : 'green' })
     if (reqId !== rowStatusReqRef.current) return
@@ -539,10 +735,11 @@ function App() {
     } catch (e) { setToast(e.message) }
   }
 
-  // 影视条目右键菜单：{ x, y, item }；删除另走显式输入确认弹窗
+  // 影视条目右键菜单：{ x, y, item }；删除另走确认弹窗
   const [contextMenu, setContextMenu] = useState(null)
+  const menuRef = useRef(null)
+  const [menuPos, setMenuPos] = useState(null)  // 量出真实宽高后算好的定位；为 null 时先隐藏定位
   const [mediaDeleteTarget, setMediaDeleteTarget] = useState(null)
-  const [mediaDeleteWord, setMediaDeleteWord] = useState('')
   // 筛选收拢在搜索框后的单一按钮：点击展开浮层，选项变化时自动关闭
   const [filterOpen, setFilterOpen] = useState(false)
   const filterRef = useRef(null)
@@ -563,13 +760,13 @@ function App() {
     const rect = filterBtnRef.current?.getBoundingClientRect()
     if (rect) {
       // 浮层高度约 420px，靠近底部时向上收，避免超出视口
-      setFilterPos({ top: Math.max(12, Math.min(rect.top, window.innerHeight - 420)), left: rect.right + 10 })
+      setFilterPos({ top: Math.max(12, Math.min(rect.top, window.innerHeight - 470)), left: rect.right + 10 })
     }
     setFilterOpen(true)
   }
   const FILTER_KEYS = mediaTab === 'music'
     ? ['artist', 'album', 'genre', 'year', 'scraped']
-    : ['year', 'scraped']
+    : ['year', 'scraped', 'status']
   const activeFilterCount = FILTER_KEYS.filter((k) => selection[k]).length
   useEffect(() => {
     if (!filterOpen) return
@@ -587,6 +784,10 @@ function App() {
   }, [filterOpen])
 
   useEffect(() => { loadBase().catch((e) => setToast(e.message)) }, [])
+  // 切换栏目时单独刷新顶部统计卡（loadBase 只在首屏跑一次）
+  useEffect(() => {
+    api.libraryHealth(mediaTab).then(setLibHealth).catch(() => setLibHealth(null))
+  }, [mediaTab])
   // 抽屉不抢弹窗的 Esc：有弹窗时由最上层 Dialog 处理。
   useEffect(() => {
     const onKey = (e) => {
@@ -600,12 +801,16 @@ function App() {
     try { localStorage.setItem(MEDIA_TAB_KEY, mediaTab) } catch (_) {}
   }, [mediaTab])
   useEffect(() => {
-    setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '' })
+    setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '', status: '', locked: '', lyrics: '' })
     setSelectedIds([]); setDetail(null); setForm({})
     setExpandedShows({}); setExpandedSeasons({}); setTvTrees({}); setTvStack([])
     setVideoDetailTab('info'); setVideoBatchMode(false)
   }, [mediaTab])
   useEffect(() => { loadTracks(1).catch((e) => setToast(e.message)) }, [selection, pageSize, sort, order, mediaTab])
+  // 海报墙按需加载：首次切到「系列电影」或任务完成后刷新，避免空视图停留。
+  useEffect(() => {
+    if (mediaTab === 'movie' && movieView === 'series') loadFranchises()
+  }, [mediaTab, movieView, refreshTick])
   // 目录是在设置里删的，删除后左侧筛选可能还指向一个已经不存在的目录，会得到空列表
   useEffect(() => {
     if (!selection.source_id) return
@@ -633,6 +838,7 @@ function App() {
   const openTrack = async (id) => {
     const reqId = ++detailReqRef.current
     setOverviewEditing(false)
+    setLockError('')
     try {
       if (mediaTab === 'music') {
         const track = await api.track(id)
@@ -646,6 +852,34 @@ function App() {
         setForm({ ...track })
       }
     } catch (e) { if (reqId === detailReqRef.current) setToast(e.message) }
+  }
+
+  const toggleLock = async () => {
+    if (!detail) return
+    const locked = Number(detail.locked) === 1
+    if (locked) {
+      if (!window.confirm('解锁该条目？解锁后将重新参与扫描、整理、刮削与去重删除。')) return
+      try {
+        await api.mediaLock(detail.id, false)
+        setLockError('')
+        setToast('已解锁')
+        await openTrack(detail.id)
+        loadTracks().catch(() => {})
+      } catch (e) { setToast(e.message) }
+      return
+    }
+    try {
+      const res = await api.mediaLock(detail.id, true)
+      setLockError('')
+      setToast(`已锁定：${res.reason || '刮削完整'}`)
+      await openTrack(detail.id)
+      loadTracks().catch(() => {})
+    } catch (e) {
+      // 加锁失败：把后端 reason 落到详情状态行，toast 只提示一句。
+      const m = e.message || ''
+      setLockError(m.replace(/^当前不满足加锁条件[：:]\s*/, ''))
+      setToast('未满足加锁条件')
+    }
   }
 
   const startTask = (id, meta = null, label = '任务') => {
@@ -692,6 +926,48 @@ function App() {
   useEffect(() => { pageRef.current = page }, [page])
   useEffect(() => { expandedShowsRef.current = expandedShows }, [expandedShows])
 
+  // 主题曲标签页：切到「主题曲」时按条目拉取；切走或换条目时由依赖变化重新请求。
+  useEffect(() => {
+    if (!detail || videoDetailTab !== 'themes') return
+    let alive = true
+    setThemesLoading(true)
+    api.mediaThemes(detail.id)
+      .then((res) => { if (alive) setThemes(res) })
+      .catch(() => { if (alive) setThemes(null) })
+      .finally(() => { if (alive) setThemesLoading(false) })
+    return () => { alive = false }
+  }, [videoDetailTab, detail?.id])
+
+  const scrapeThemes = async () => {
+    if (!detail || themesScraping) return
+    setThemesScraping(true)
+    try {
+      const res = await api.scrapeMediaThemes(detail.id, { force: true })
+      setThemes({ items: res.items || [], source: res.source || '', updated_at: res.updated_at || '' })
+      setToast(res.message || '主题曲已更新')
+    } catch (e) {
+      setToast(`主题曲刮削失败：${e.message}`)
+    } finally {
+      setThemesScraping(false)
+    }
+  }
+
+  // 下载 Emby 可播放的主题曲：首首写节目根目录 theme.mp3，多首写 theme-music/。
+  const downloadThemesAudio = async () => {
+    if (!detail || themesAudioBusy) return
+    setThemesAudioBusy(true)
+    try {
+      const res = await api.downloadThemeAudio(detail.id, { force: false, max_songs: 1 })
+      const fresh = await api.mediaThemes(detail.id)
+      setThemes(fresh)
+      setToast(res.message || `已下载 ${res.downloaded || 0} 首主题曲`)
+    } catch (e) {
+      setToast(`主题曲下载失败：${e.message}`)
+    } finally {
+      setThemesAudioBusy(false)
+    }
+  }
+
   // 展开中的剧集重新拉取季/集树，分集标题与集号随刮削/重命名立即更新
   const reloadTvTrees = async () => {
     if (mediaTab !== 'tv') return
@@ -712,21 +988,29 @@ function App() {
 
   // 任务完成后：刷新列表 + 当前条目详情 + 展开中的剧集树 + 季/集详情面板，
   // 并给图片 URL 换版本号，海报/剧照不再需要切换页面才更新。
+  // 只刷新「用户当前正在看的那一条」：任务结束时用户已切到别的条目，就只刷列表，
+  // 不再把详情改回刚刮削完的那条；250ms 防抖让连续多个任务完成只跑一次。
   useEffect(() => {
     if (!refreshTick) return
     let alive = true
-    bumpMediaAssets()
-    ;(async () => {
-      try { await loadBase() } catch (_) {}
-      try { await loadTracks(pageRef.current) } catch (e) { if (alive) setToast(e.message) }
-      if (!alive) return
-      const targetId = pendingMediaRef.current || detailRef.current?.id
-      pendingMediaRef.current = null
-      if (targetId) await openTrack(targetId)
-      await reloadTvTrees()
-      if (alive) setTvNodeVersion((v) => v + 1)
-    })()
-    return () => { alive = false }
+    const viewedId = detailRef.current?.id
+    const timer = setTimeout(() => {
+      ;(async () => {
+        try { await loadBase() } catch (_) {}
+        try { await loadTracks(pageRef.current) } catch (e) { if (alive) setToast(e.message) }
+        if (!alive || detailRef.current?.id !== viewedId) return
+        const target = pendingMediaRef.current
+        pendingMediaRef.current = null
+        if (target && target === detailRef.current?.id) {
+          await openTrack(target)
+          if (!alive || detailRef.current?.id !== viewedId) return
+        }
+        await reloadTvTrees()
+        bumpMediaAssets()
+        if (alive) setTvNodeVersion((v) => v + 1)
+      })()
+    }, 250)
+    return () => { alive = false; clearTimeout(timer) }
   }, [refreshTick])
 
   // 命名检查：刮削完成后自动检查（右下角常驻提示，需用户确认），也可由详情页「检查命名」手动打开弹窗。
@@ -800,7 +1084,11 @@ function App() {
     // 下载整理的扫描结束后才拉清单，不再靠固定延时碰运气
     if (t.meta?.refreshIngest) setIngestRefresh((n) => n + 1)
     setTasks((ts) => ts.map((x) => (x.id === t.id ? { ...x, done: true } : x)))
-    setToast(task?.message || (task?.status === 'done' ? '任务完成' : '任务已结束'))
+    // 成功完成不再弹 toast：任务中心里已经显示了同一句结果，重复提示只会遮挡界面。
+    // 仅失败 / 取消时提示一次，避免用户错过异常。
+    if (task?.status !== 'done') {
+      setToast(task?.message || '任务已结束')
+    }
     scheduleTaskClear(t.id)
     if (task?.status === 'done') {
       // 整理目录的单条刮削只写元数据：条目仍留在待办，等「执行迁移」时再移动文件。
@@ -856,8 +1144,24 @@ function App() {
   const scan = async () => {
     try {
       const res = await api.scan(selection.source_id ? Number(selection.source_id) : null)
-      startTask(res.task_id, null, '扫描目录')
+      startTask(res.task_id, { refreshMedia: true }, '更新目录')
     } catch (e) { setToast(e.message) }
+  }
+
+  // 刷新按钮是唯一入口：默认更新目录；影视有选中项/处于批量编辑时只更新选中条目。
+  const refreshMediaSelected = async () => {
+    const ids = [...new Set(selectedIds.map(Number))].filter((id) => Number.isFinite(id) && id > 0)
+    if (!ids.length) return
+    const label = mediaTab === 'movie' ? '电影' : '节目'
+    try {
+      const res = await api.mediaRefreshBatch(ids)
+      startTask(res.task_id, { refreshMedia: true }, `更新${ids.length} 个${label}`)
+      setToast(`已开始更新 ${ids.length} 个${label}，进度见任务中心`)
+    } catch (e) { setToast(e.message) }
+  }
+  const handleRefresh = () => {
+    if (!isMusic && (videoBatchMode || selectedIds.length)) return refreshMediaSelected()
+    return scan()
   }
 
   // 左栏栏目后的 +：直接选择目录并挂到对应媒体库下，添加后立刻后台扫描。
@@ -938,8 +1242,25 @@ function App() {
   const openItemMenu = (e, item) => {
     e.preventDefault()
     e.stopPropagation()
+    setMenuPos(null)
     setContextMenu({ x: e.clientX, y: e.clientY, item })
   }
+  // 量出菜单真实宽高后再定位：靠下/靠右时翻到光标上方/左侧，避免下半截被裁掉。
+  useLayoutEffect(() => {
+    if (!contextMenu) { setMenuPos(null); return }
+    const el = menuRef.current
+    if (!el) { setMenuPos(null); return }
+    const w = el.offsetWidth
+    const h = el.offsetHeight
+    const pad = 8
+    let left = contextMenu.x
+    if (contextMenu.x + w > window.innerWidth - pad) left = contextMenu.x - w
+    left = Math.max(pad, Math.min(left, window.innerWidth - w - pad))
+    let top = contextMenu.y
+    if (contextMenu.y + h > window.innerHeight - pad) top = contextMenu.y - h
+    top = Math.max(pad, Math.min(top, window.innerHeight - h - pad))
+    setMenuPos({ left, top })
+  }, [contextMenu])
   useEffect(() => {
     if (!contextMenu) return
     const close = () => setContextMenu(null)
@@ -958,6 +1279,23 @@ function App() {
     }
   }, [contextMenu])
 
+  const openMediaFolder = async (item) => {
+    if (!item?.id) return
+    try {
+      const res = await api.mediaOpenFolder(item.id)
+      setToast(`已打开目录：${res?.path || item.title}`)
+    } catch (e) { setToast(e.message) }
+  }
+
+  // 只在详情「视频文件」卡点击路径时调用；路径必须来自已入库的文件记录。
+  const openFilePath = async (path) => {
+    if (!path) return
+    try {
+      const res = await api.openPath(path)
+      setToast(`已打开目录：${res?.path || path}`)
+    } catch (e) { setToast(e.message) }
+  }
+
   const runMediaMenuAction = async (action) => {
     const item = contextMenu?.item
     setContextMenu(null)
@@ -968,8 +1306,27 @@ function App() {
         setDetail(item); setModal('videoscrape')
         return
       }
+      if (action === 'openfolder') {
+        await openMediaFolder(item)
+        return
+      }
+      if (action === 'openfilefolder') {
+        const res = await api.mediaOpenFileFolder(item.id)
+        setToast(`已打开目录：${res?.path || item.title}`)
+        return
+      }
+      if (action === 'embyrefresh') {
+        const res = await api.embyRefreshItem(item.id)
+        setToast(res.message || `已通知 Emby 刷新：${item.title}`)
+        return
+      }
       if (action === 'delete') {
-        setMediaDeleteTarget(item); setMediaDeleteWord('')
+        setMediaDeleteTarget(item)
+        return
+      }
+      if (action === 'themes') {
+        const res = await api.scrapeMediaThemes(item.id, { force: true })
+        setToast(res.message || `主题曲已更新：${item.title}`)
         return
       }
       let res, taskLabel
@@ -995,11 +1352,11 @@ function App() {
   }
 
   const confirmMediaDelete = async () => {
-    if (!mediaDeleteTarget || mediaDeleteWord !== '删除') return
+    if (!mediaDeleteTarget) return
     const target = mediaDeleteTarget
     try {
-      const res = await api.mediaDeleteFiles(target.id, mediaDeleteWord)
-      setMediaDeleteTarget(null); setMediaDeleteWord('')
+      const res = await api.mediaDeleteFiles(target.id, '删除')
+      setMediaDeleteTarget(null)
       setDetail(null); setSelectedIds((ids) => ids.filter((id) => id !== target.id))
       if (res?.task_id && startTask) {
         startTask(res.task_id, { refreshMedia: true }, `删除媒体 · ${target.title}`)
@@ -1068,14 +1425,14 @@ function App() {
   const isMusic = mediaTab === 'music'
   const currentFilters = isMusic ? filters : (mediaFilters[mediaTab] || {})
   const visibleSources = sources.filter((s) => (s.media_type || 'music') === mediaTab)
-  // 目录管理统一收进设置：「媒体库目录」页是唯一的新增/删除/标记云盘入口
-  const dirsTab = `${mediaTab}-dirs`
-  const openDirs = () => { setSettingsTab(dirsTab); setModal('settings') }
-  // 顶部统计条：按当前栏目给四个数字，全部来自已有接口，不额外发请求。
+  // 顶部统计条：数据来自 /api/library/health（单次 SQL 聚合，缺的维度补 0），
+  // 未加载到时回退到 filters / stats 的既有字段，避免出现 undefined。
   const scrapedCounts = currentFilters.scraped || []
   const scrapedDone = scrapedCounts.find((x) => String(x.value) === '1')?.count || 0
   const scrapedTodo = scrapedCounts.find((x) => String(x.value) === '0')?.count || 0
   const musicTodo = libStats ? Math.max(0, Number(libStats.tracks || 0) - Number(libStats.scraped || 0)) : scrapedTodo
+  const health = libHealth || {}
+  const healthTodo = libHealth ? Math.max(0, Number(libHealth.total || 0) - Number(libHealth.scraped || 0)) : null
   // 快照里有缺集的节目，若本次实时比对判定已齐全就从统计里剔除；反之补上实时发现的。
   const missingShowIds = new Set([
     ...auditMissingIds.filter((id) => liveMissingStatus[id] !== false),
@@ -1083,22 +1440,30 @@ function App() {
   ])
   const missingShowCount = missingShowIds.size
   const statCards = isMusic ? [
-    { label: '曲目', value: libStats?.tracks ?? result.total, icon: 'music', color: 'purple' },
-    { label: '艺术家', value: libStats?.artists ?? (filters.artist || []).length, icon: 'globe', color: 'cyan' },
-    { label: '专辑', value: libStats?.albums ?? (filters.album || []).length, icon: 'layers', color: 'pink' },
-    { label: '待刮削', value: musicTodo, icon: 'alert', color: musicTodo ? 'amber' : 'green' },
+    { label: '曲目', value: health.total ?? libStats?.tracks ?? result.total, icon: 'music', color: 'purple' },
+    { label: '专辑', value: health.albums ?? libStats?.albums ?? (filters.album || []).length, icon: 'layers', color: 'cyan' },
+    { label: '缺歌词', value: health.no_lyrics ?? libStats?.no_lyrics ?? 0, icon: 'list',
+      color: (health.no_lyrics ?? libStats?.no_lyrics ?? 0) ? 'amber' : 'green',
+      onClick: () => setSelection((s) => ({ ...s, lyrics: '0' })), hint: '点击只看缺歌词的曲目' },
+    { label: '待刮削', value: healthTodo ?? musicTodo, icon: 'alert',
+      color: (healthTodo ?? musicTodo) ? 'amber' : 'green' },
   ] : mediaTab === 'movie' ? [
-    { label: '影片', value: result.total, icon: 'film', color: 'purple' },
-    { label: '已刮削', value: scrapedDone, icon: 'check', color: 'green' },
-    { label: '待刮削', value: scrapedTodo, icon: 'alert', color: scrapedTodo ? 'amber' : 'green' },
-    { label: '目录', value: visibleSources.length, icon: 'drive', color: 'cyan', onClick: openDirs, hint: '管理电影目录' },
+    { label: '影片', value: health.total ?? result.total, icon: 'film', color: 'purple' },
+    { label: '系列', value: health.series_count ?? 0, icon: 'layers', color: 'cyan',
+      onClick: () => setMovieView('series'),
+      hint: `${health.series_movie_count ?? 0} 部影片归属于系列，点击查看海报墙` },
+    { label: '已刮削', value: health.scraped ?? scrapedDone, icon: 'check', color: 'green' },
+    { label: '缺海报', value: health.no_poster ?? 0, icon: 'panel',
+      color: (health.no_poster ?? 0) ? 'amber' : 'green', hint: '缺少 poster 的条目数' },
   ] : [
-    { label: '节目', value: result.total, icon: 'tv', color: 'purple' },
-    { label: '待刮削', value: scrapedTodo, icon: 'alert', color: scrapedTodo ? 'amber' : 'green' },
+    { label: '节目', value: health.total ?? result.total, icon: 'tv', color: 'purple' },
+    { label: '待刮削', value: healthTodo ?? scrapedTodo, icon: 'alert',
+      color: (healthTodo ?? scrapedTodo) ? 'amber' : 'green',
+      onClick: () => setSelection((s) => ({ ...s, scraped: '0' })), hint: '点击只看未刮削' },
     { label: '缺集', value: missingShowCount, icon: 'alert',
       color: missingShowCount ? 'amber' : 'green',
       onClick: () => setModal('episodeaudit'), hint: '查看缺集总览' },
-    { label: '目录', value: visibleSources.length, icon: 'drive', color: 'cyan', onClick: openDirs, hint: '管理节目目录' },
+    { label: '连载中', value: health.ongoing ?? 0, icon: 'activity', color: 'cyan', hint: '未完结节目不会被自动加锁' },
   ]
   // 输入框有实际变化才显示保存按钮；不再需要一个无意义的「编辑元数据」开关。
   const videoDirty = !!detail && !isMusic && editableVideoKeys(mediaTab).some(
@@ -1122,19 +1487,18 @@ function App() {
   const producerRows = detailCredits.filter((c) => c.role_type === 'producer')
 
   // 任务中心抽成变量：媒体库视图贴在详情栏底部，下载整理全屏页则浮在右下角。
-  // 之前它只存在于详情栏里，下载整理页看不到扫描等后台任务。
-  const taskDock = tasks.length > 0 ? (
-    <div className={`task-dock${taskCenterOpen ? ' open' : ''}`}>
-      <button className="task-dock-head" onClick={() => setTaskCenterOpen((o) => !o)}>
+  // 收起后不保留空壳，固定一个恢复入口，避免任务进度看不见也点不回来。
+  const runningTaskCount = tasks.filter((t) => !t.done).length
+  const taskDock = tasks.length > 0 && taskCenterOpen ? (
+    <div className="task-dock open">
+      <button className="task-dock-head" onClick={() => setTaskCenterOpen(false)}
+        title="收起任务中心" aria-label="收起任务中心">
         <span className="task-dock-title">任务中心
-          {tasks.some((t) => !t.done) && (
-            <span className="task-badge">{tasks.filter((t) => !t.done).length}</span>
-          )}
+          {!!runningTaskCount && <span className="task-badge">{runningTaskCount}</span>}
         </span>
-        <span className="muted small">{taskCenterOpen ? '收起 ▾' : '展开 ▴'}</span>
+        <span className="muted small">收起 ▾</span>
       </button>
-      {taskCenterOpen && (
-        <div className="task-center-list">
+      <div className="task-center-list">
           {visibleTasks.map((t) => (
             <div key={t.id} className="task-center-item">
               <div className="task-center-item-head">
@@ -1148,9 +1512,16 @@ function App() {
           {tasks.length > 3 && (
             <div className="task-center-more">还有 {tasks.length - 3} 个任务在后台运行，完整记录见「任务记录」</div>
           )}
-        </div>
-      )}
+      </div>
     </div>
+  ) : null
+  const taskRestore = tasks.length > 0 && !taskCenterOpen ? (
+    <button type="button" className="task-restore" onClick={() => setTaskCenterOpen(true)}
+      title="展开任务中心查看进度" aria-label="展开任务中心查看进度">
+      <Icon name="activity" size={14} />
+      <span>任务中心</span>
+      {!!runningTaskCount && <b className="task-badge">{runningTaskCount}</b>}
+    </button>
   ) : null
 
   return (
@@ -1240,7 +1611,7 @@ function App() {
 
       <div className="workspace">
         {view === 'ingest' ? (
-          <IngestV2 startTask={startTask} onCounts={setIngestCounts} onAddDir={addIngestDir} refreshKey={ingestRefresh} />
+          <IngestV2 startTask={startTask} onCounts={setIngestCounts} onAddDir={addIngestDir} refreshKey={ingestRefresh} settings={settings} />
         ) : (
       <div className="layout">
         <main className="center">
@@ -1264,11 +1635,19 @@ function App() {
                   onClick={() => setSelection({ ...selection, q: '' })}>×</button>
               )}
             </div>
+            {mediaTab === 'movie' && (
+              <div className="view-switch" role="group" aria-label="电影库视图">
+                <button type="button" className={`btn subtle${movieView === 'list' ? ' on' : ''}`}
+                  aria-pressed={movieView === 'list'} onClick={() => setMovieView('list')}>列表</button>
+                <button type="button" className={`btn subtle${movieView === 'series' ? ' on' : ''}`}
+                  aria-pressed={movieView === 'series'} onClick={() => setMovieView('series')}>系列电影</button>
+              </div>
+            )}
             <div className="filter-anchor search-filter" ref={filterRef}>
               <button type="button" ref={filterBtnRef}
-                className={`btn subtle${activeFilterCount ? ' filter-on' : ''}`}
-                onClick={toggleFilter} title="筛选条件">
-                <Icon name="list" size={14} /> 筛选
+                className={`btn subtle icon-only${activeFilterCount ? ' filter-on' : ''}`}
+                onClick={toggleFilter} title="筛选条件" aria-label="筛选条件">
+                <Icon name="list" size={14} />
                 {activeFilterCount > 0 && <b className="rail-badge">{activeFilterCount}</b>}
               </button>
               {filterOpen && (
@@ -1286,24 +1665,44 @@ function App() {
                   {isMusic && renderFilter('artist', '艺术家')}
                   {isMusic && renderFilter('album', '专辑')}
                   {isMusic && renderFilter('genre', '流派')}
+                  {isMusic && renderFilter('lyrics', '歌词')}
                   {renderFilter('year', '年份')}
                   <div className="filter-group">
                     <div className="filter-title">刮削状态</div>
-                    <select value={selection.scraped || ''} onChange={(e) => setSelection({ ...selection, scraped: e.target.value })}>
+                    <select value={selection.scraped || ''} onChange={(e) => setSelection({ ...selection, scraped: e.target.value, status: '' })}>
                       <option value="">全部</option>
                       {(currentFilters.scraped || []).map((f) => <option key={f.value} value={f.value}>{f.value === '1' ? '已刮削完整' : '未刮削'} ({f.count})</option>)}
                     </select>
                   </div>
-                  <button className="btn subtle full" onClick={() => setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '' })}>清除筛选</button>
+                  {!isMusic && (
+                    <div className="filter-group">
+                      <div className="filter-title">整理状态</div>
+                      <select value={selection.status || ''} onChange={(e) => setSelection({ ...selection, status: e.target.value, scraped: '' })}>
+                        <option value="">全部</option>
+                        <option value="unscraped">未刮削</option>
+                        <option value="todo">待整理（命名不合规）</option>
+                        <option value="done">已整理</option>
+                      </select>
+                    </div>
+                  )}
+                  {!isMusic && (
+                    <div className="filter-group">
+                      <div className="filter-title">锁定状态</div>
+                      <select value={selection.locked || ''} onChange={(e) => setSelection({ ...selection, locked: e.target.value })}>
+                        <option value="">全部</option>
+                        <option value="1">已锁定</option>
+                        <option value="0">未锁定</option>
+                      </select>
+                    </div>
+                  )}
+                  <button className="btn subtle full" onClick={() => setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '', status: '', locked: '', lyrics: '' })}>清除筛选</button>
                 </div>
               )}
             </div>
-            <button type="button" className="btn subtle icon-only" title="重新读取列表" onClick={() => loadTracks()}>
+            <button type="button" className="btn subtle icon-only" title={(!isMusic && (videoBatchMode || selectedIds.length)) ? `更新选中的${mediaTab === 'movie' ? '电影' : '节目'}` : `更新${MEDIA_LABELS[mediaTab]}目录`}
+              aria-label={(!isMusic && (videoBatchMode || selectedIds.length)) ? `更新选中的${mediaTab === 'movie' ? '电影' : '节目'}` : `更新${MEDIA_LABELS[mediaTab]}目录`}
+              onClick={handleRefresh}>
               <Icon name="refresh" size={14} />
-            </button>
-            <button type="button" className="btn subtle icon-only" title={`扫描全部${MEDIA_LABELS[mediaTab]}目录`}
-              onClick={() => { setSelection({ ...selection, source_id: '' }); scan() }}>
-              <Icon name="search" size={14} />
             </button>
             {isMusic ? (
               <>
@@ -1367,6 +1766,7 @@ function App() {
               ['artist', selection.artist && `艺术家：${selection.artist}`],
               ['album', selection.album && `专辑：${selection.album}`],
               ['genre', selection.genre && `流派：${selection.genre}`],
+              ['lyrics', selection.lyrics && (selection.lyrics === '0' ? '缺歌词' : selection.lyrics === '1' ? '有歌词' : '歌词不完整')],
               ['year', selection.year && `年份：${selection.year}`],
               ['scraped', selection.scraped && (selection.scraped === '1' ? '已刮削完整' : '未刮削')],
               ['source_id', selection.source_id && `目录：${visibleSources.find((s) => String(s.id) === String(selection.source_id))?.name || '已选'}`],
@@ -1380,13 +1780,18 @@ function App() {
                     {label}<span aria-hidden="true">×</span>
                   </button>
                 ))}
-                <button className="filter-chip clear" onClick={() => setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '' })}>
+                <button className="filter-chip clear" onClick={() => setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '', status: '', locked: '', lyrics: '' })}>
                   清除全部
                 </button>
               </div>
             )
           })()}
           <div className="song-panel">
+            {mediaTab === 'movie' && movieView === 'series' ? (
+              <SeriesWall data={franchiseData} loading={franchiseLoading} error={franchiseError}
+                onRetry={loadFranchises} onOpenMovie={(id) => openTrack(id)} />
+            ) : (
+              <>
             <div className="table-wrap">
               <table className={isMusic ? 'music-list' : (mediaTab === 'movie' ? 'video-list movie-list' : 'video-list tv-list')}>
                 {isMusic ? (
@@ -1398,6 +1803,7 @@ function App() {
                     <th className="sortable col-year" onClick={() => toggleSort('year')}>年份{sortMark('year')}</th>
                     <th className="sortable col-fmt" onClick={() => toggleSort('format')}>格式{sortMark('format')}</th>
                     <th className="sortable col-dur" onClick={() => toggleSort('duration')}>时长{sortMark('duration')}</th>
+                    <th className="sortable col-lyric" onClick={() => toggleSort('has_lyrics')}>歌词{sortMark('has_lyrics')}</th>
                   </tr></thead>
                 ) : mediaTab === 'movie' ? (
                   <thead><tr>
@@ -1438,6 +1844,7 @@ function App() {
                             </div>
                           </td>
                           <td>{t.artist}</td><td>{t.album}</td><td>{t.year}</td><td>{t.format}</td><td>{duration(t.duration)}</td>
+                          <td className="col-lyric">{lyricBadge(t)}</td>
                         </tr>
                       )
                     }
@@ -1450,10 +1857,13 @@ function App() {
                             </td>
                           )}
                           <td className="title-cell">
-                            {!!t.poster_path && <img className="media-thumb" src={assetUrl(`/api/media/${t.id}/poster`)} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                            {(t.has_poster || t.poster_path) && <img className="media-thumb" src={assetUrl(`/api/media/${t.id}/poster`)} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                            {Number(t.locked) ? <span className="media-lock" title={t.lock_reason || '已锁定，整理/刮削/删除会跳过'}><Icon name="lock" size={12} /></span> : null}
                             {t.title}
                             {!!mediaBadges(t).length && <span className="media-badges">{mediaBadges(t).map(([label, kind], i) => <em key={i} className={`media-badge ${kind}`} title={label}>{label}</em>)}</span>}
-                            <small>{t.sample_path || t.media_key}</small>
+                            {(t.sample_path || t.media_key) && (
+                              <small title={t.sample_path || t.media_key}>{t.sample_path || t.media_key}</small>
+                            )}
                           </td>
                           <td>{t.year || '-'}</td><td><RatingCell item={t} /></td>
                           <td className="col-res">{t.resolution || '-'}</td><td className="col-fmt">{t.format || '-'}</td>
@@ -1470,9 +1880,12 @@ function App() {
                             <button className={`tree-toggle${showOpen ? ' open' : ''}`} onClick={(e) => { e.stopPropagation(); toggleShow(t.id) }} title={showOpen ? '收起季与分集' : '展开季与分集'}>▶</button>
                           </td>
                           <td className="title-cell tree-show-cell">
-                            {!!t.poster_path && <img className="media-thumb" src={assetUrl(`/api/media/${t.id}/poster`)} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                            {(t.has_poster || t.poster_path) && <img className="media-thumb" src={assetUrl(`/api/media/${t.id}/poster`)} alt="" loading="lazy" onError={(e) => { e.currentTarget.style.display = 'none' }} />}
+                            {Number(t.locked) ? <span className="media-lock" title={t.lock_reason || '已锁定，整理/刮削/删除会跳过'}><Icon name="lock" size={12} /></span> : null}
                             {t.title}
-                            <small>{t.episode_path || t.media_key}</small>
+                            {(t.episode_path || t.media_key) && (
+                              <small title={t.episode_path || t.media_key}>{t.episode_path || t.media_key}</small>
+                            )}
                           </td>
                           <td>{t.year || '-'}</td>
                           <td>{t.season_count || 0} 季 · {t.episode_count || 0} 集</td>
@@ -1507,7 +1920,7 @@ function App() {
                                         {episodeBadges(ep).map(([label, kind], i) => <em key={i} className={`media-badge ${kind}`} title={label}>{label}</em>)}
                                       </span>
                                     )}
-                                    {!!ep.rel_path && <small>{ep.rel_path}</small>}
+                                    {!!ep.rel_path && <small title={ep.rel_path}>{ep.rel_path}</small>}
                                   </td>
                                   <td>{ep.air_date || '-'}</td>
                                   <td>{`S${String(ep.season_number || 0).padStart(2, '0')}E${ep.episode_number ? String(ep.episode_number).padStart(2, '0') : '??'}`}</td>
@@ -1532,7 +1945,7 @@ function App() {
                       </td></tr>
                     )
                     if (listLoading && !result.items.length) return (
-                      <>{[0, 1, 2, 3].map((i) => (
+                      <>{Array.from({ length: 13 }, (_, i) => (
                         <tr key={`sk-${i}`} className="skeleton-row">
                           {Array.from({ length: span }, (_, c) => <td key={c}><span className="skeleton sk-title" /></td>)}
                         </tr>
@@ -1546,7 +1959,7 @@ function App() {
                             <strong>{filtered ? '没有符合条件的条目' : `还没有${isMusic ? '音乐' : (mediaTab === 'movie' ? '电影' : '节目')}`}</strong>
                             <span>{filtered ? '换个关键词，或清除筛选后重试。' : '先在左侧添加目录并扫描，索引建立后这里会显示条目。'}</span>
                             {filtered
-                              ? <button className="btn subtle small-btn" onClick={() => setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '' })}>清除筛选</button>
+                              ? <button className="btn subtle small-btn" onClick={() => setSelection({ source_id: '', artist: '', album: '', genre: '', q: '', year: '', scraped: '', status: '', locked: '', lyrics: '' })}>清除筛选</button>
                               : <button className="btn subtle small-btn" onClick={scan}>扫描目录</button>}
                           </div>
                         </td></tr>
@@ -1560,6 +1973,8 @@ function App() {
             <div className="pager">
               <span className="muted small">共 {result.total} {isMusic ? '首' : (mediaTab === 'movie' ? '部' : '部节目')} · 已全部展示</span>
             </div>
+              </>
+            )}
           </div>
           {/* 竖屏常驻操作条：选中条目后不必划回顶部找「刮削」 */}
           {!isMusic && (
@@ -1661,13 +2076,22 @@ function App() {
             <>
               <div className="detail-head">
                 <div className="cover-box">
-                  {detail.poster_path
+                  {(detail.poster_path || detail.has_poster)
                     ? <img src={assetUrl(`/api/media/${detail.id}/poster`)} alt="海报" onError={(e) => { e.currentTarget.style.display = 'none' }} />
                     : <div className="no-cover">无海报</div>}
                 </div>
                 <div className="detail-title-block">
                   <h2>{detail.title}</h2>
                   <p className="muted">{detail.year || '年份未知'} · {mediaTab === 'movie' ? '电影' : '节目'}{detail.certification ? ` · ${detail.certification}` : ''}</p>
+                  {(Number(detail.locked) || detail.lock_reason || lockError) && (
+                    <p className={`lock-state${lockError ? ' error' : ''}`}>
+                      {lockError
+                        ? `未锁定 · ${lockError}`
+                        : Number(detail.locked)
+                          ? `已锁定 · ${detail.lock_reason || '刮削完整'}`
+                          : `未锁定 · ${detail.lock_reason}`}
+                    </p>
+                  )}
                   <div className="detail-score">
                     {Number(detail.imdb_rating) > 0 && (
                       <a className="score-item" target="_blank" rel="noreferrer" title="IMDb 评分"
@@ -1702,9 +2126,16 @@ function App() {
                     )}
                   </div>
                 </div>
+                <button type="button"
+                  className={`lock-chip${Number(detail.locked) ? ' locked' : ''}`}
+                  title={Number(detail.locked) ? '点击解锁' : '点击锁定（需满足完整性条件）'}
+                  onClick={toggleLock}>
+                  <Icon name={Number(detail.locked) ? 'lock' : 'unlock'} size={14} />
+                  {Number(detail.locked) ? '已锁定' : '未锁定'}
+                </button>
               </div>
               <div className="video-tabs">
-                {[['info', '影片信息'], ['cast', '演员'], ['files', '视频文件'], ['art', '艺术图']].map(([k, label]) => (
+                {[['info', '影片信息'], ['cast', '演员'], ['themes', '主题曲'], ['files', '视频文件'], ['art', '艺术图']].map(([k, label]) => (
                   <button key={k} className={`video-tab${videoDetailTab === k ? ' active' : ''}`}
                     onClick={() => setVideoDetailTab(k)}>{label}</button>
                 ))}
@@ -1752,14 +2183,74 @@ function App() {
                   </>
                 )}
 
+                {videoDetailTab === 'themes' && (
+                  <div className="theme-list">
+                    <div className="theme-list-head">
+                      <span className="muted small">
+                        {themesLoading ? '加载中…'
+                          : themes?.source === 'bangumi' ? '来源 Bangumi'
+                          : themes?.source === 'jikan' ? '来源 MAL'
+                          : '暂无数据'}
+                      </span>
+                      <div className="theme-head-actions">
+                        <button className="btn subtle small-btn" disabled={themesAudioBusy} onClick={downloadThemesAudio}>
+                          {themesAudioBusy ? '下载中…' : '下载主题曲（Emby 可播放）'}
+                        </button>
+                        <button className="btn subtle small-btn" disabled={themesScraping} onClick={scrapeThemes}>
+                          {themesScraping ? '刮削中…' : ((themes?.items || []).length ? '重新刮削' : '刮削主题曲')}
+                        </button>
+                      </div>
+                    </div>
+                    <p className="muted small theme-audio-hint">
+                      首首保存到节目根目录 <code>theme.mp3</code>，Emby 浏览时自动播放；多首保存到 <code>theme-music/</code>。
+                    </p>
+                    {(() => {
+                      const items = themes?.items || []
+                      if (!items.length) {
+                        return <p className="muted small">暂无主题曲。动漫类节目可点「刮削主题曲」获取；真人剧暂无公开数据源。</p>
+                      }
+                      const meta = { op: ['片头曲', 'OP'], ed: ['片尾曲', 'ED'], in: ['插入曲', 'IN'], theme: ['主题歌', 'TM'] }
+                      const groups = []
+                      for (const it of items) {
+                        const m = meta[it.kind] || [it.kind || '主题歌', 'TM']
+                        const last = groups[groups.length - 1]
+                        if (!last || last.kind !== it.kind) groups.push({ kind: it.kind, label: m[0], prefix: m[1], items: [] })
+                        groups[groups.length - 1].items.push(it)
+                      }
+                      return groups.map((g) => (
+                        <div key={g.kind} className="theme-group">
+                          <div className="theme-group-title">{g.label}</div>
+                          {g.items.map((it) => (
+                            <div key={it.id} className="theme-item">
+                              <span className={`theme-tag theme-tag-${it.kind || 'theme'}`}>{g.prefix}{it.order_no || 1}</span>
+                              <div className="theme-item-text">
+                                <div className="theme-song">{it.song || '（未知曲名）'}</div>
+                                {it.artist ? <div className="theme-artist">{it.artist}</div> : null}
+                              </div>
+                              <div className="theme-audio">
+                                {it.local_path ? (
+                                  <audio controls preload="none" src={api.themeAudioUrl(detail.id, it.id)} />
+                                ) : (
+                                  <span className="muted small">未下载</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ))
+                    })()}
+                  </div>
+                )}
+
                 {videoDetailTab === 'files' && (
                   <>
                     <div className="section-head">{mediaTab === 'movie' ? '视频文件' : '季与单集'}</div>
                     <div className="detail-file-list">
-                      {(detail.files || []).map((f) => <FileDetailCard key={`f${f.id}`} f={f} />)}
+                      {(detail.files || []).map((f) => <FileDetailCard key={`f${f.id}`} f={f} onOpenPath={openFilePath} />)}
                       {(detail.episodes || []).slice(0, 500).map((e) => (
                         <FileDetailCard key={`e${e.id}`} f={e}
-                          episodeLabel={`S${String(e.season_number || 0).padStart(2, '0')}E${String(e.episode_number || 0).padStart(2, '0')} · ${e.title || episodeFileName(e.rel_path)}`} />
+                          episodeLabel={`S${String(e.season_number || 0).padStart(2, '0')}E${String(e.episode_number || 0).padStart(2, '0')} · ${e.title || episodeFileName(e.rel_path)}`}
+                          onOpenPath={openFilePath} />
                       ))}
                       {!(detail.files || []).length && !(detail.episodes || []).length && <p className="muted small">暂无文件</p>}
                     </div>
@@ -1851,19 +2342,22 @@ function App() {
         onClose={() => setNamingPrompt(null)}
         onDone={(res) => { afterTask(); setToast(res?.message || '已按规则整理') }} />}
       {contextMenu && (
-        <div className="context-menu" role="menu"
-          style={{
-            left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - 240)),
-            top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - 270)),
-          }}
+        <div className="context-menu" role="menu" ref={menuRef}
+          style={menuPos
+            ? { left: menuPos.left, top: menuPos.top }
+            : { visibility: 'hidden', left: 0, top: 0 }}
           onMouseDown={(e) => e.stopPropagation()}>
           <div className="context-menu-title" title={contextMenu.item.title}>{contextMenu.item.title}</div>
           <button role="menuitem" onClick={() => runMediaMenuAction('scrape')}>刮削此{mediaTab === 'movie' ? '电影' : '节目'}</button>
           <button role="menuitem" onClick={() => runMediaMenuAction('auto')}>自动刮削此{mediaTab === 'movie' ? '电影' : '节目'}</button>
           <button role="menuitem" onClick={() => runMediaMenuAction('refresh')}>更新选定{mediaTab === 'movie' ? '电影' : '节目'}</button>
+          <button role="menuitem" onClick={() => runMediaMenuAction('embyrefresh')}>在 Emby 中刷新此{mediaTab === 'movie' ? '电影' : '节目'}</button>
+          <button role="menuitem" onClick={() => runMediaMenuAction('openfolder')}>打开{mediaTab === 'movie' ? '电影' : '节目'}媒体根目录</button>
+          <button role="menuitem" onClick={() => runMediaMenuAction('openfilefolder')}>打开视频文件所在目录</button>
           <div className="context-menu-sep" />
           <button role="menuitem" onClick={() => runMediaMenuAction('cast')}>补齐{mediaTab === 'movie' ? '电影' : '节目'}演员照片</button>
           <button role="menuitem" onClick={() => runMediaMenuAction('art')}>补齐{mediaTab === 'movie' ? '电影' : '节目'}艺术图</button>
+          <button role="menuitem" onClick={() => runMediaMenuAction('themes')}>刮削主题曲</button>
           <div className="context-menu-sep" />
           <button role="menuitem" className="danger" onClick={() => runMediaMenuAction('delete')}>删除选定{mediaTab === 'movie' ? '电影' : '节目'}</button>
         </div>
@@ -1874,18 +2368,13 @@ function App() {
             <strong>确定删除「{mediaDeleteTarget.title}」？</strong>
             <span>对应目录（或索引文件）会移入系统废纸篓，数据库条目同步删除；废纸篓中可恢复。</span>
           </div>
-          <label className="delete-word-field">
-            <span>请输入「删除」确认</span>
-            <input value={mediaDeleteWord} autoFocus placeholder="删除"
-              onChange={(e) => setMediaDeleteWord(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') confirmMediaDelete() }} />
-          </label>
           <div className="modal-actions">
-            <button className="btn danger" disabled={mediaDeleteWord !== '删除'} onClick={confirmMediaDelete}>确认删除</button>
+            <button className="btn danger" autoFocus onClick={confirmMediaDelete}>确认删除</button>
             <button className="btn subtle" onClick={() => setMediaDeleteTarget(null)}>取消</button>
           </div>
         </Modal>
       )}
+      {taskRestore}
       {queue.length > 0 && <Player queue={queue} index={queueIndex} onIndexChange={setQueueIndex} onQueueChange={(nq, ni) => { setQueue(nq); setQueueIndex(Math.max(0, ni)) }} />}
     </div>
   )

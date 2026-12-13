@@ -62,6 +62,102 @@ def test_connection():
         raise EmbyError(f"连接 Emby 失败：{exc}")
 
 
+def _path_map_pairs():
+    """读取「本机=>Emby」前缀映射，长前缀优先。"""
+    raw = get_settings().get("emby_path_map") or ""
+    pairs = []
+    for line in str(raw).splitlines():
+        if "=>" not in line:
+            continue
+        local, remote = line.split("=>", 1)
+        local, remote = local.strip(), remote.strip().replace("\\", "/").rstrip("/")
+        if local and remote:
+            pairs.append((local.rstrip("/"), remote))
+    return sorted(pairs, key=lambda item: -len(item[0]))
+
+
+def to_emby_path(path):
+    """把本机媒体路径转换为 Emby 里看到的路径。"""
+    raw = str(path or "").replace("\\", "/")
+    norm = _norm_path(raw)
+    for local, remote in _path_map_pairs():
+        lnorm = _norm_path(local)
+        if norm == lnorm or norm.startswith(lnorm + "/"):
+            return remote + raw[len(local):]
+    return raw
+
+
+def refresh_item(media_id, media_type="", local_path=""):
+    """按路径在 Emby 中定位单个条目并触发 Refresh，而不是整库重扫。"""
+    url, key = _config()
+    with connect() as conn:
+        row = conn.execute("SELECT id,media_type,title FROM media_titles WHERE id=?", (media_id,)).fetchone()
+    if not row:
+        raise EmbyError("影视条目不存在")
+    media_type = media_type or row["media_type"]
+    if not local_path:
+        try:
+            from video_artwork import _media_root
+            local_path, _ = _media_root(media_type, media_id)
+        except Exception:
+            local_path = ""
+    if not local_path:
+        raise EmbyError("找不到该条目的本机目录，无法在 Emby 中定位")
+    emby_path = to_emby_path(local_path)
+    target_norm = _norm_path(emby_path)
+    user_id = _get_user_id(_client(url, key), (get_settings().get("emby_user_id") or "").strip())
+    found = None
+    start, limit = 0, 2000
+    with _client(url, key) as client:
+        while True:
+            r = client.get("/emby/Items", params={
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie,Series,Episode",
+                "Fields": "Path",
+                "StartIndex": start,
+                "Limit": limit,
+                "UserId": user_id,
+            })
+            r.raise_for_status()
+            items = (r.json() or {}).get("Items") or []
+            for item in items:
+                path = _norm_path(item.get("Path") or "")
+                if path == target_norm:
+                    found = item
+                    break
+            if found or len(items) < limit:
+                break
+            start += limit
+        if not found:
+            # 兜底：目标目录（剧集/电影文件夹）本身没有独立媒体项时，刷新其中一集。
+            for item in items:
+                path = _norm_path(item.get("Path") or "")
+                if path.startswith(target_norm + "/"):
+                    found = item
+                    break
+        if not found:
+            raise EmbyError(
+                f"Emby 中找不到对应条目：{emby_path}。请检查 Emby 路径映射与媒体库扫描范围。"
+            )
+        params = {
+            "Recursive": "true",
+            "MetadataRefreshMode": "FullRefresh",
+            "ImageRefreshMode": "Default",
+            "ReplaceAllMetadata": "false",
+            "ReplaceAllImages": "false",
+        }
+        r = client.post(f"/emby/Items/{found['Id']}/Refresh", params=params)
+        r.raise_for_status()
+    return {
+        "ok": True,
+        "item_id": found["Id"],
+        "item_name": found.get("Name") or "",
+        "emby_path": found.get("Path") or emby_path,
+        "mapped_path": emby_path,
+        "message": f"已通知 Emby 刷新「{found.get('Name') or row['title']}」",
+    }
+
+
 def refresh_library():
     """通知 Emby 立即扫描媒体库，让重命名后的磁盘文件与 NFO 生效。"""
     url, key = _config()
